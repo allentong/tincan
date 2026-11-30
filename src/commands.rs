@@ -1321,14 +1321,17 @@ mod tests {
         }
     }
 
-    fn temp_db() -> PathBuf {
-        let db = std::env::temp_dir().join(format!(
-            "tincan-wait-test-{}-{}.db",
-            std::process::id(),
-            now()
-        ));
-        let _ = std::fs::remove_file(&db);
-        db
+    fn temp_store() -> (PathBuf, PathBuf) {
+        let team =
+            std::env::temp_dir().join(format!("tincan-wait-test-{}-{}", std::process::id(), now()));
+        let tincan_dir = team.join(".tincan");
+        std::fs::create_dir_all(&tincan_dir).unwrap();
+        // Same as resolve_team: canonicalize before connect so OPEN_NOFOLLOW is not tripped
+        // by macOS /var -> /private/var (store.rs).
+        let db = std::fs::canonicalize(&tincan_dir)
+            .unwrap()
+            .join("tincan.db");
+        (team, db)
     }
 
     #[test]
@@ -1339,7 +1342,7 @@ mod tests {
                 ("TINCAN_HEARTBEAT_REFRESH_SECS", "0.1"),
             ],
             || {
-                let db = temp_db();
+                let (team, db) = temp_store();
                 let conn = connect(&db).unwrap();
                 let stale = now() - 10.0;
                 conn.execute(
@@ -1358,7 +1361,7 @@ mod tests {
                     stale
                 );
                 assert_eq!(peer.state(), PeerState::Active);
-                let _ = std::fs::remove_file(db);
+                let _ = std::fs::remove_dir_all(team);
             },
         );
     }
