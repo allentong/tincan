@@ -9,8 +9,12 @@
 mod cmd;
 
 use serde_json::{Value, json};
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const STDERR_READ_CAP: usize = 4096;
 
 pub trait Waker {
     /// Recent screen text, used to skip a nudge while a turn is running. None = can't tell.
@@ -240,17 +244,27 @@ fn run_with_timeout(cmd: &mut Command, timeout: std::time::Duration) -> io::Resu
     std::os::unix::process::CommandExt::process_group(cmd, 0);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(cmd, 0x0000_0200);
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let deadline = std::time::Instant::now() + timeout;
+    let stderr_log = StderrLog::open().ok();
+    match stderr_log.as_ref() {
+        Some(log) => match log.for_child() {
+            Ok(stderr) => {
+                cmd.stderr(Stdio::from(stderr));
+            }
+            Err(_) => {
+                cmd.stderr(Stdio::null());
+            }
+        },
+        None => {
+            cmd.stderr(Stdio::null());
+        }
+    }
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             #[cfg(unix)]
             unsafe {
                 libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
@@ -263,16 +277,105 @@ fn run_with_timeout(cmd: &mut Command, timeout: std::time::Duration) -> io::Resu
                 "wake helper timed out",
             ));
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(10));
     };
+    let stderr_bytes = stderr_log
+        .map(|log| log.read_head().unwrap_or_default())
+        .unwrap_or_default();
     let mut bytes = vec![];
     if let Some(mut stdout) = child.stdout.take() {
-        std::io::Read::read_to_end(&mut stdout, &mut bytes)?;
+        stdout.read_to_end(&mut bytes)?;
     }
     if !status.success() {
-        return Err(io::Error::other(format!("wake helper exited {status}")));
+        let mut msg = format!("wake helper exited {status}");
+        if let Some(line) = stderr_first_line(&stderr_bytes) {
+            msg.push_str(": ");
+            msg.push_str(&line);
+        }
+        return Err(io::Error::other(msg));
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Stderr goes to an unlinked owner-only temp file so backgrounded helpers can keep writing
+/// without blocking `send` or taking SIGPIPE when we stop reading a pipe.
+struct StderrLog {
+    file: File,
+    #[cfg(windows)]
+    path: std::path::PathBuf,
+}
+
+impl StderrLog {
+    fn open() -> io::Result<Self> {
+        let path = std::env::temp_dir().join(format!(
+            "tincan-wake-{}-{}",
+            std::process::id(),
+            crate::store::now()
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = OpenOptions::new()
+                .read(true)
+                .append(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            fs::remove_file(&path)?;
+            Ok(Self { file })
+        }
+        #[cfg(windows)]
+        {
+            let file = OpenOptions::new()
+                .read(true)
+                .append(true)
+                .create_new(true)
+                .open(&path)?;
+            Ok(Self { file, path })
+        }
+    }
+
+    fn for_child(&self) -> io::Result<File> {
+        self.file.try_clone()
+    }
+
+    fn read_head(self) -> io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; STDERR_READ_CAP];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            let n = self.file.read_at(&mut buf, 0)?;
+            buf.truncate(n);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            let n = self.file.seek_read(&mut buf, 0)?;
+            buf.truncate(n);
+        }
+        Ok(buf)
+    }
+}
+
+impl Drop for StderrLog {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn stderr_first_line(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let line = text.lines().find(|l| !l.trim().is_empty())?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    const MAX: usize = 200;
+    Some(if line.len() <= MAX {
+        line.to_string()
+    } else {
+        format!("{}…", &line[..line.floor_char_boundary(MAX)])
+    })
 }
 
 #[cfg(test)]
@@ -308,6 +411,86 @@ mod tests {
         );
         assert!(parse(&json!({"name": "z", "nudge": [["x", "{text}"]]}), false).is_ok());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_stderr_surfaces_in_error() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "echo 'Access denied - only processes started inside cmux can connect' >&2; exit 1",
+        ]);
+        let error = run_with_timeout(&mut command, std::time::Duration::from_secs(3))
+            .expect_err("helper should fail");
+        let msg = error.to_string();
+        assert!(msg.contains("exit status: 1"), "{msg}");
+        assert!(
+            msg.contains("Access denied - only processes started inside cmux can connect"),
+            "{msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_background_stderr_does_not_block_send() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 2 >&2 & exit 0"]);
+        let started = Instant::now();
+        run_with_timeout(&mut command, Duration::from_secs(3)).expect("helper should exit 0");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "elapsed={:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_background_heavy_stderr_is_not_sigpipe_killed() {
+        fn on_path(name: &str) -> bool {
+            std::env::var_os("PATH").is_some_and(|paths| {
+                std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+            })
+        }
+        if !on_path("perl") {
+            eprintln!("skip: perl not on PATH");
+            return;
+        }
+        if !on_path("bash") {
+            eprintln!("skip: bash not on PATH");
+            return;
+        }
+        let marker = std::env::temp_dir().join(format!(
+            "tincan-wake-marker-{}-{}",
+            std::process::id(),
+            crate::store::now()
+        ));
+        let _ = fs::remove_file(&marker);
+        let marker_path = marker.to_string_lossy().into_owned();
+        let script = format!(
+            r#"perl -MPOSIX -e 'if (fork) {{ exit 0 }} POSIX::setsid() or die $!; exec @ARGV' bash -c 'set -e -o pipefail; head -c 200000 </dev/zero | tr "\0" x >&2; sleep 0.3; echo ok > {marker_path:?}' </dev/null >/dev/null & exit 0"#
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]);
+        run_with_timeout(&mut command, Duration::from_secs(3)).expect("helper should exit 0");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if fs::read_to_string(&marker)
+                .ok()
+                .is_some_and(|s| s.trim() == "ok")
+            {
+                let _ = fs::remove_file(&marker);
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "background writer never finished (no SIGPIPE marker)"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    // Windows: StderrLog Drop and seek_read path untested here.
 
     #[cfg(unix)]
     #[test]

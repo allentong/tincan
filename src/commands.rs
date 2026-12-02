@@ -1104,6 +1104,7 @@ fn wait(
 ) -> Result<Option<Value>> {
     let me = me(conn, as_role, caller)?;
     let deadline = now() + timeout;
+    let mut last_refresh = me.last_seen;
     // A session started with --stay serves the session that started it, and ends with it.
     let lead = std::env::var("TINCAN_LEAD").ok().filter(|l| !l.is_empty());
     loop {
@@ -1121,6 +1122,10 @@ fn wait(
             return Ok(Some(
                 json!({"ok": true, "role": me.role, "unread": n, "timed_out": n == 0}),
             ));
+        }
+        let t = now();
+        if t - last_refresh >= identity::heartbeat_refresh_secs() && touch(conn, &me.role).is_ok() {
+            last_refresh = t;
         }
         std::thread::sleep(WAIT_POLL_INTERVAL);
     }
@@ -1152,6 +1157,7 @@ fn wait_replies(
     }
     let recipients: Vec<String> = serde_json::from_str(&recipients).unwrap_or_default();
     let deadline = now() + timeout;
+    let mut last_refresh = me.last_seen;
     let mut inactive_since = std::collections::HashMap::new();
     loop {
         let all_peers: Vec<Peer> = conn
@@ -1198,6 +1204,10 @@ fn wait_replies(
                 json!({"ok": true, "role": me.role, "id": id, "replied": replied,
                                   "waiting": waiting, "ended": ended, "timed_out": !waiting.is_empty()}),
             ));
+        }
+        let t = now();
+        if t - last_refresh >= identity::heartbeat_refresh_secs() && touch(conn, &me.role).is_ok() {
+            last_refresh = t;
         }
         std::thread::sleep(WAIT_POLL_INTERVAL);
     }
@@ -1282,4 +1292,159 @@ fn install_skills() -> Result<Option<Value>> {
     Ok(Some(
         json!({"ok": true, "installed": installed, "skipped": skipped}),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{wait, wait_replies};
+    use crate::identity::{LazyCaller, PeerState, get_peer};
+    use crate::store::{connect, now};
+    use rusqlite::params;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    struct EnvGuard(Vec<(String, Option<String>)>);
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in &self.0 {
+                // SAFETY: tests run under ENV_LOCK and restore values they replaced.
+                match v {
+                    Some(val) => unsafe { std::env::set_var(k, val) },
+                    None => unsafe { std::env::remove_var(k) },
+                }
+            }
+        }
+    }
+
+    fn with_env(vars: &[(&str, &str)], f: impl FnOnce()) {
+        let _guard = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+        let prev: Vec<_> = vars
+            .iter()
+            .map(|(k, _)| (k.to_string(), std::env::var(k).ok()))
+            .collect();
+        for (k, v) in vars {
+            // SAFETY: serialized by ENV_LOCK; EnvGuard restores on drop even after a panic.
+            unsafe { std::env::set_var(k, v) };
+        }
+        let _restore = EnvGuard(prev);
+        f();
+    }
+
+    fn temp_store() -> (PathBuf, PathBuf) {
+        let team =
+            std::env::temp_dir().join(format!("tincan-wait-test-{}-{}", std::process::id(), now()));
+        let tincan_dir = team.join(".tincan");
+        std::fs::create_dir_all(&tincan_dir).unwrap();
+        // Same as resolve_team: canonicalize before connect so OPEN_NOFOLLOW is not tripped
+        // by macOS /var -> /private/var (store.rs).
+        let db = std::fs::canonicalize(&tincan_dir)
+            .unwrap()
+            .join("tincan.db");
+        (team, db)
+    }
+
+    fn peer_last_seen(db: &Path, role: &str) -> f64 {
+        let conn = connect(db).unwrap();
+        get_peer(&conn, role).unwrap().unwrap().last_seen
+    }
+
+    fn poll_last_seen_refreshed(db: &Path, role: &str, stale: f64, within: Duration) {
+        let deadline = Instant::now() + within;
+        loop {
+            if peer_last_seen(db, role) > stale + 0.05 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "last_seen for {role} did not refresh before wait ended (stale={stale})"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn wait_refreshes_peer_during_poll() {
+        with_env(
+            &[
+                ("TINCAN_HEARTBEAT_TTL_SECS", "2"),
+                ("TINCAN_HEARTBEAT_REFRESH_SECS", "0.1"),
+            ],
+            || {
+                let (team, db) = temp_store();
+                let stale = now() - 10.0;
+                connect(&db)
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO peers(role, harness, session_key, pid, registered_at, last_seen, status, wake, workspace)
+                         VALUES (?1, ?2, NULL, NULL, ?3, ?3, 'active', NULL, ?4)",
+                        params!["bot", "claude", stale, "/tmp"],
+                    )
+                    .unwrap();
+                let db_wait = db.clone();
+                let team_wait = team.clone();
+                let handle = thread::spawn(move || {
+                    let conn = connect(&db_wait).unwrap();
+                    let caller = LazyCaller::default();
+                    wait(&conn, Some("bot"), &caller, 5.0).unwrap();
+                    let _ = std::fs::remove_dir_all(team_wait);
+                });
+                poll_last_seen_refreshed(&db, "bot", stale, Duration::from_millis(500));
+                assert_eq!(
+                    get_peer(&connect(&db).unwrap(), "bot")
+                        .unwrap()
+                        .unwrap()
+                        .state(),
+                    PeerState::Active
+                );
+                handle.join().unwrap();
+                let _ = std::fs::remove_dir_all(team);
+            },
+        );
+    }
+
+    #[test]
+    fn wait_replies_refreshes_peer_during_poll() {
+        with_env(
+            &[
+                ("TINCAN_HEARTBEAT_TTL_SECS", "2"),
+                ("TINCAN_HEARTBEAT_REFRESH_SECS", "0.1"),
+            ],
+            || {
+                let (team, db) = temp_store();
+                let stale = now() - 10.0;
+                let t = now();
+                let pid = i64::from(std::process::id());
+                let conn = connect(&db).unwrap();
+                conn.execute(
+                    "INSERT INTO peers(role, harness, session_key, pid, registered_at, last_seen, status, wake, workspace)
+                     VALUES ('lead', 'claude', NULL, NULL, ?1, ?1, 'active', NULL, '/tmp'),
+                            ('r1', 'codex', NULL, ?2, ?1, ?1, 'active', NULL, '/tmp')",
+                    params![stale, pid],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO messages(id, sender, client_id, kind, body, reply_to, hop, no_reply, created_at, recipients)
+                     VALUES ('m1', 'lead', NULL, 'dm', 'q', NULL, 0, 0, ?1, '[\"r1\"]')",
+                    [t],
+                )
+                .unwrap();
+                let db_wait = db.clone();
+                let team_wait = team.clone();
+                let handle = thread::spawn(move || {
+                    let conn = connect(&db_wait).unwrap();
+                    let caller = LazyCaller::default();
+                    wait_replies(&conn, Some("lead"), &caller, "m1", 5.0).unwrap();
+                    let _ = std::fs::remove_dir_all(team_wait);
+                });
+                poll_last_seen_refreshed(&db, "lead", stale, Duration::from_millis(500));
+                handle.join().unwrap();
+                let _ = std::fs::remove_dir_all(team);
+            },
+        );
+    }
 }
