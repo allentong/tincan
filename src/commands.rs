@@ -1124,8 +1124,7 @@ fn wait(
             ));
         }
         let t = now();
-        if t - last_refresh >= identity::heartbeat_refresh_secs() {
-            touch(conn, &me.role)?;
+        if t - last_refresh >= identity::heartbeat_refresh_secs() && touch(conn, &me.role).is_ok() {
             last_refresh = t;
         }
         std::thread::sleep(WAIT_POLL_INTERVAL);
@@ -1207,8 +1206,7 @@ fn wait_replies(
             ));
         }
         let t = now();
-        if t - last_refresh >= identity::heartbeat_refresh_secs() {
-            touch(conn, &me.role)?;
+        if t - last_refresh >= identity::heartbeat_refresh_secs() && touch(conn, &me.role).is_ok() {
             last_refresh = t;
         }
         std::thread::sleep(WAIT_POLL_INTERVAL);
@@ -1305,28 +1303,36 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, OnceLock};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    struct EnvGuard(Vec<(String, Option<String>)>);
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in &self.0 {
+                // SAFETY: tests run under ENV_LOCK and restore values they replaced.
+                match v {
+                    Some(val) => unsafe { std::env::set_var(k, val) },
+                    None => unsafe { std::env::remove_var(k) },
+                }
+            }
+        }
+    }
 
     fn with_env(vars: &[(&str, &str)], f: impl FnOnce()) {
         let _guard = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
         let prev: Vec<_> = vars
             .iter()
-            .map(|(k, _)| (*k, std::env::var(k).ok()))
+            .map(|(k, _)| (k.to_string(), std::env::var(k).ok()))
             .collect();
         for (k, v) in vars {
-            // SAFETY: serialized by ENV_LOCK; each test restores prior values.
+            // SAFETY: serialized by ENV_LOCK; EnvGuard restores on drop even after a panic.
             unsafe { std::env::set_var(k, v) };
         }
+        let _restore = EnvGuard(prev);
         f();
-        for (k, v) in prev {
-            match v {
-                // SAFETY: serialized by ENV_LOCK; each test restores prior values.
-                Some(val) => unsafe { std::env::set_var(k, val) },
-                None => unsafe { std::env::remove_var(k) },
-            }
-        }
     }
 
     fn temp_store() -> (PathBuf, PathBuf) {
@@ -1345,6 +1351,20 @@ mod tests {
     fn peer_last_seen(db: &Path, role: &str) -> f64 {
         let conn = connect(db).unwrap();
         get_peer(&conn, role).unwrap().unwrap().last_seen
+    }
+
+    fn poll_last_seen_refreshed(db: &Path, role: &str, stale: f64, within: Duration) {
+        let deadline = Instant::now() + within;
+        loop {
+            if peer_last_seen(db, role) > stale + 0.05 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "last_seen for {role} did not refresh before wait ended (stale={stale})"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -1373,12 +1393,7 @@ mod tests {
                     wait(&conn, Some("bot"), &caller, 5.0).unwrap();
                     let _ = std::fs::remove_dir_all(team_wait);
                 });
-                thread::sleep(Duration::from_millis(150));
-                let last_seen = peer_last_seen(&db, "bot");
-                assert!(
-                    last_seen > stale + 0.05,
-                    "last_seen should refresh before wait ends (stale={stale}, last_seen={last_seen})"
-                );
+                poll_last_seen_refreshed(&db, "bot", stale, Duration::from_millis(500));
                 assert_eq!(
                     get_peer(&connect(&db).unwrap(), "bot")
                         .unwrap()
@@ -1426,12 +1441,7 @@ mod tests {
                     wait_replies(&conn, Some("lead"), &caller, "m1", 5.0).unwrap();
                     let _ = std::fs::remove_dir_all(team_wait);
                 });
-                thread::sleep(Duration::from_millis(150));
-                let last_seen = peer_last_seen(&db, "lead");
-                assert!(
-                    last_seen > stale + 0.05,
-                    "last_seen should refresh before wait_replies ends (stale={stale}, last_seen={last_seen})"
-                );
+                poll_last_seen_refreshed(&db, "lead", stale, Duration::from_millis(500));
                 handle.join().unwrap();
                 let _ = std::fs::remove_dir_all(team);
             },
