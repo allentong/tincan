@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/allentong/tincan/compare/v0.1.0...v0.1.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* surface wake errors, keep waiting peers alive, tighten harness match ([#38](https://github.com/allentong/tincan/issues/38)) ([22833e6](https://github.com/allentong/tincan/commit/22833e6cc494d26083d2e0243170e4d50d47b0d4))
+
 ## 0.1.0 (2026-10-09)
 
 
