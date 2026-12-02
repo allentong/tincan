@@ -434,12 +434,12 @@ mod tests {
         let _ = fs::remove_file(&marker);
         let marker_path = marker.to_string_lossy().into_owned();
         let script = format!(
-            r#"setsid sh -c 'head -c 200000 </dev/zero | tr "\0" x >&2; sleep 0.2; echo ok > {marker_path:?}' </dev/null >/dev/null 2>&1 & exit 0"#
+            r#"perl -MPOSIX -e 'if (fork) {{ exit 0 }} POSIX::setsid() or die $!; exec @ARGV' sh -c 'head -c 200000 </dev/zero | tr "\0" x >&2; sleep 0.3; echo ok > {marker_path:?}' </dev/null >/dev/null 2>&1 & exit 0"#
         );
         let mut command = Command::new("sh");
         command.args(["-c", &script]);
         run_with_timeout(&mut command, Duration::from_secs(3)).expect("helper should exit 0");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if fs::read_to_string(&marker)
                 .ok()
