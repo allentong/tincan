@@ -9,8 +9,16 @@
 mod cmd;
 
 use serde_json::{Value, json};
-use std::io;
-use std::process::{Command, Stdio};
+use std::io::{self, Read};
+use std::process::{ChildStderr, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const STDERR_DRAIN_CAP: usize = 4096;
+const STDERR_DRAIN_TAIL: Duration = Duration::from_millis(50);
 
 pub trait Waker {
     /// Recent screen text, used to skip a nudge while a turn is running. None = can't tell.
@@ -245,12 +253,21 @@ fn run_with_timeout(cmd: &mut Command, timeout: std::time::Duration) -> io::Resu
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let deadline = std::time::Instant::now() + timeout;
+    let child_done = Arc::new(AtomicBool::new(false));
+    let stderr = child.stderr.take().expect("piped stderr");
+    let (stderr_tx, stderr_rx) = mpsc::sync_channel(1);
+    thread::spawn({
+        let child_done = Arc::clone(&child_done);
+        move || {
+            let _ = stderr_tx.send(drain_stderr(stderr, child_done));
+        }
+    });
+    let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             #[cfg(unix)]
             unsafe {
                 libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
@@ -263,15 +280,15 @@ fn run_with_timeout(cmd: &mut Command, timeout: std::time::Duration) -> io::Resu
                 "wake helper timed out",
             ));
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     };
+    child_done.store(true, Ordering::Relaxed);
+    let stderr_bytes = stderr_rx
+        .recv_timeout(STDERR_DRAIN_TAIL + Duration::from_millis(25))
+        .unwrap_or_default();
     let mut bytes = vec![];
     if let Some(mut stdout) = child.stdout.take() {
-        std::io::Read::read_to_end(&mut stdout, &mut bytes)?;
-    }
-    let mut stderr_bytes = vec![];
-    if let Some(mut stderr) = child.stderr.take() {
-        std::io::Read::read_to_end(&mut stderr, &mut stderr_bytes)?;
+        stdout.read_to_end(&mut bytes)?;
     }
     if !status.success() {
         let mut msg = format!("wake helper exited {status}");
@@ -282,6 +299,48 @@ fn run_with_timeout(cmd: &mut Command, timeout: std::time::Duration) -> io::Resu
         return Err(io::Error::other(msg));
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn drain_stderr(mut stderr: ChildStderr, child_done: Arc<AtomicBool>) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = stderr.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags >= 0 {
+            unsafe {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut buf = [0u8; 512];
+    let mut tail_deadline = None::<Instant>;
+    loop {
+        match stderr.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                tail_deadline = None;
+                let room = STDERR_DRAIN_CAP.saturating_sub(out.len());
+                if room == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n.min(room)]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if child_done.load(Ordering::Relaxed) {
+                    let end =
+                        *tail_deadline.get_or_insert_with(|| Instant::now() + STDERR_DRAIN_TAIL);
+                    if Instant::now() >= end {
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => break,
+        }
+    }
+    out
 }
 
 fn stderr_first_line(bytes: &[u8]) -> Option<String> {
@@ -350,7 +409,21 @@ mod tests {
         );
     }
 
-    // Windows: wake helpers are not unit-tested here.
+    #[cfg(unix)]
+    #[test]
+    fn helper_background_stderr_does_not_block_send() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "while sleep 1; do :; done >&2 & exit 0"]);
+        let started = Instant::now();
+        run_with_timeout(&mut command, Duration::from_secs(3)).expect("helper should exit 0");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "elapsed={:?}",
+            started.elapsed()
+        );
+    }
+
+    // Windows: stderr drain / background-helper behavior not unit-tested here.
 
     #[cfg(unix)]
     #[test]
