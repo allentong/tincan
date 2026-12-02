@@ -10,7 +10,7 @@ mod cmd;
 
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -244,12 +244,20 @@ fn run_with_timeout(cmd: &mut Command, timeout: std::time::Duration) -> io::Resu
     std::os::unix::process::CommandExt::process_group(cmd, 0);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(cmd, 0x0000_0200);
-    let stderr_log = StderrLog::open()?;
-    cmd.stderr(Stdio::from(
-        stderr_log
-            .for_child()
-            .map_err(|e| io::Error::other(format!("wake stderr log: {e}")))?,
-    ));
+    let stderr_log = StderrLog::open().ok();
+    match stderr_log.as_ref() {
+        Some(log) => match log.for_child() {
+            Ok(stderr) => {
+                cmd.stderr(Stdio::from(stderr));
+            }
+            Err(_) => {
+                cmd.stderr(Stdio::null());
+            }
+        },
+        None => {
+            cmd.stderr(Stdio::null());
+        }
+    }
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -271,7 +279,9 @@ fn run_with_timeout(cmd: &mut Command, timeout: std::time::Duration) -> io::Resu
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let stderr_bytes = stderr_log.read_head().unwrap_or_default();
+    let stderr_bytes = stderr_log
+        .map(|log| log.read_head().unwrap_or_default())
+        .unwrap_or_default();
     let mut bytes = vec![];
     if let Some(mut stdout) = child.stdout.take() {
         stdout.read_to_end(&mut bytes)?;
@@ -307,7 +317,7 @@ impl StderrLog {
             use std::os::unix::fs::OpenOptionsExt;
             let file = OpenOptions::new()
                 .read(true)
-                .write(true)
+                .append(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(&path)?;
@@ -318,7 +328,7 @@ impl StderrLog {
         {
             let file = OpenOptions::new()
                 .read(true)
-                .write(true)
+                .append(true)
                 .create_new(true)
                 .open(&path)?;
             Ok(Self { file, path })
@@ -330,16 +340,27 @@ impl StderrLog {
     }
 
     fn read_head(self) -> io::Result<Vec<u8>> {
-        let mut file = self.file;
-        #[cfg(windows)]
-        let path = self.path;
-        file.seek(SeekFrom::Start(0))?;
         let mut buf = vec![0u8; STDERR_READ_CAP];
-        let n = file.read(&mut buf)?;
-        buf.truncate(n);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            let n = self.file.read_at(&mut buf, 0)?;
+            buf.truncate(n);
+        }
         #[cfg(windows)]
-        let _ = fs::remove_file(path);
+        {
+            use std::os::windows::fs::FileExt;
+            let n = self.file.seek_read(&mut buf, 0)?;
+            buf.truncate(n);
+        }
         Ok(buf)
+    }
+}
+
+impl Drop for StderrLog {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -426,6 +447,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn helper_background_heavy_stderr_is_not_sigpipe_killed() {
+        fn on_path(name: &str) -> bool {
+            std::env::var_os("PATH").is_some_and(|paths| {
+                std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+            })
+        }
+        if !on_path("perl") {
+            eprintln!("skip: perl not on PATH");
+            return;
+        }
+        if !on_path("bash") {
+            eprintln!("skip: bash not on PATH");
+            return;
+        }
         let marker = std::env::temp_dir().join(format!(
             "tincan-wake-marker-{}-{}",
             std::process::id(),
@@ -434,7 +468,7 @@ mod tests {
         let _ = fs::remove_file(&marker);
         let marker_path = marker.to_string_lossy().into_owned();
         let script = format!(
-            r#"perl -MPOSIX -e 'if (fork) {{ exit 0 }} POSIX::setsid() or die $!; exec @ARGV' sh -c 'head -c 200000 </dev/zero | tr "\0" x >&2; sleep 0.3; echo ok > {marker_path:?}' </dev/null >/dev/null 2>&1 & exit 0"#
+            r#"perl -MPOSIX -e 'if (fork) {{ exit 0 }} POSIX::setsid() or die $!; exec @ARGV' bash -c 'set -e -o pipefail; head -c 200000 </dev/zero | tr "\0" x >&2; sleep 0.3; echo ok > {marker_path:?}' </dev/null >/dev/null & exit 0"#
         );
         let mut command = Command::new("sh");
         command.args(["-c", &script]);
@@ -456,7 +490,7 @@ mod tests {
         }
     }
 
-    // Windows: stderr file sink not unit-tested here.
+    // Windows: StderrLog Drop and seek_read path untested here.
 
     #[cfg(unix)]
     #[test]
