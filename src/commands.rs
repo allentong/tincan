@@ -1158,6 +1158,7 @@ fn wait_replies(
     }
     let recipients: Vec<String> = serde_json::from_str(&recipients).unwrap_or_default();
     let deadline = now() + timeout;
+    let mut last_refresh = me.last_seen;
     let mut inactive_since = std::collections::HashMap::new();
     loop {
         let all_peers: Vec<Peer> = conn
@@ -1204,6 +1205,11 @@ fn wait_replies(
                 json!({"ok": true, "role": me.role, "id": id, "replied": replied,
                                   "waiting": waiting, "ended": ended, "timed_out": !waiting.is_empty()}),
             ));
+        }
+        let t = now();
+        if t - last_refresh >= identity::heartbeat_refresh_secs() {
+            touch(conn, &me.role)?;
+            last_refresh = t;
         }
         std::thread::sleep(WAIT_POLL_INTERVAL);
     }
@@ -1292,12 +1298,14 @@ fn install_skills() -> Result<Option<Value>> {
 
 #[cfg(test)]
 mod tests {
-    use super::wait;
-    use crate::identity::{LazyCaller, PeerState};
+    use super::{wait, wait_replies};
+    use crate::identity::{LazyCaller, PeerState, get_peer};
     use crate::store::{connect, now};
     use rusqlite::params;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::{Mutex, OnceLock};
+    use std::thread;
+    use std::time::Duration;
 
     static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -1334,33 +1342,97 @@ mod tests {
         (team, db)
     }
 
+    fn peer_last_seen(db: &Path, role: &str) -> f64 {
+        let conn = connect(db).unwrap();
+        get_peer(&conn, role).unwrap().unwrap().last_seen
+    }
+
     #[test]
-    fn wait_refreshes_heartbeat_only_peer() {
+    fn wait_refreshes_peer_during_poll() {
         with_env(
             &[
-                ("TINCAN_HEARTBEAT_TTL_SECS", "0.4"),
+                ("TINCAN_HEARTBEAT_TTL_SECS", "2"),
                 ("TINCAN_HEARTBEAT_REFRESH_SECS", "0.1"),
             ],
             || {
                 let (team, db) = temp_store();
-                let conn = connect(&db).unwrap();
                 let stale = now() - 10.0;
+                connect(&db)
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO peers(role, harness, session_key, pid, registered_at, last_seen, status, wake, workspace)
+                         VALUES (?1, ?2, NULL, NULL, ?3, ?3, 'active', NULL, ?4)",
+                        params!["bot", "claude", stale, "/tmp"],
+                    )
+                    .unwrap();
+                let db_wait = db.clone();
+                let team_wait = team.clone();
+                let handle = thread::spawn(move || {
+                    let conn = connect(&db_wait).unwrap();
+                    let caller = LazyCaller::default();
+                    wait(&conn, Some("bot"), &caller, 5.0).unwrap();
+                    let _ = std::fs::remove_dir_all(team_wait);
+                });
+                thread::sleep(Duration::from_millis(150));
+                let last_seen = peer_last_seen(&db, "bot");
+                assert!(
+                    last_seen > stale + 0.05,
+                    "last_seen should refresh before wait ends (stale={stale}, last_seen={last_seen})"
+                );
+                assert_eq!(
+                    get_peer(&connect(&db).unwrap(), "bot")
+                        .unwrap()
+                        .unwrap()
+                        .state(),
+                    PeerState::Active
+                );
+                handle.join().unwrap();
+                let _ = std::fs::remove_dir_all(team);
+            },
+        );
+    }
+
+    #[test]
+    fn wait_replies_refreshes_peer_during_poll() {
+        with_env(
+            &[
+                ("TINCAN_HEARTBEAT_TTL_SECS", "2"),
+                ("TINCAN_HEARTBEAT_REFRESH_SECS", "0.1"),
+            ],
+            || {
+                let (team, db) = temp_store();
+                let stale = now() - 10.0;
+                let t = now();
+                let pid = i64::from(std::process::id());
+                let conn = connect(&db).unwrap();
                 conn.execute(
                     "INSERT INTO peers(role, harness, session_key, pid, registered_at, last_seen, status, wake, workspace)
-                     VALUES (?1, ?2, NULL, NULL, ?3, ?3, 'active', NULL, ?4)",
-                    params!["bot", "claude", stale, "/tmp"],
+                     VALUES ('lead', 'claude', NULL, NULL, ?1, ?1, 'active', NULL, '/tmp'),
+                            ('r1', 'codex', NULL, ?2, ?1, ?1, 'active', NULL, '/tmp')",
+                    params![stale, pid],
                 )
                 .unwrap();
-                let caller = LazyCaller::default();
-                wait(&conn, Some("bot"), &caller, 0.35).unwrap();
-                let peer = crate::identity::get_peer(&conn, "bot").unwrap().unwrap();
+                conn.execute(
+                    "INSERT INTO messages(id, sender, client_id, kind, body, reply_to, hop, no_reply, created_at, recipients)
+                     VALUES ('m1', 'lead', NULL, 'dm', 'q', NULL, 0, 0, ?1, '[\"r1\"]')",
+                    [t],
+                )
+                .unwrap();
+                let db_wait = db.clone();
+                let team_wait = team.clone();
+                let handle = thread::spawn(move || {
+                    let conn = connect(&db_wait).unwrap();
+                    let caller = LazyCaller::default();
+                    wait_replies(&conn, Some("lead"), &caller, "m1", 5.0).unwrap();
+                    let _ = std::fs::remove_dir_all(team_wait);
+                });
+                thread::sleep(Duration::from_millis(150));
+                let last_seen = peer_last_seen(&db, "lead");
                 assert!(
-                    peer.last_seen > stale + 0.05,
-                    "last_seen={} stale={}",
-                    peer.last_seen,
-                    stale
+                    last_seen > stale + 0.05,
+                    "last_seen should refresh before wait_replies ends (stale={stale}, last_seen={last_seen})"
                 );
-                assert_eq!(peer.state(), PeerState::Active);
+                handle.join().unwrap();
                 let _ = std::fs::remove_dir_all(team);
             },
         );

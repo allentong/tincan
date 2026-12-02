@@ -6,7 +6,7 @@ use std::cell::OnceCell;
 
 /// Peers bound to no PID (one-shot harnesses) go stale after this long without a call.
 pub const HEARTBEAT_TTL_SECS: f64 = 15.0 * 60.0;
-/// Heartbeat-only peers refresh `last_seen` at most this often during `wait` and hooks.
+/// Waiting peers refresh `last_seen` at most this often during `wait` / `wait --replies-to` and hooks.
 pub const HEARTBEAT_REFRESH_SECS: f64 = 60.0;
 
 fn env_secs(name: &str, default: f64) -> f64 {
