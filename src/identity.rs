@@ -449,13 +449,49 @@ pub fn touch_if_stale(conn: &Connection, peer: &Peer) -> Result<()> {
     Ok(())
 }
 
-/// Role names: 1-64 of `[A-Za-z0-9._-]`, so they're safe in messages, shells and `*` broadcasts.
-pub fn valid_role(role: &str) -> bool {
-    !role.is_empty()
-        && role.len() <= 64
-        && role
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+/// Safe identifier for roles, harnesses, and wake drivers: 1-64 of `[A-Za-z0-9._-]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafeName(String);
+
+impl SafeName {
+    pub fn parse(raw: impl Into<String>) -> std::result::Result<Self, String> {
+        let s = raw.into();
+        if !s.is_empty()
+            && s.len() <= 64
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            Ok(Self(s))
+        } else {
+            Err(format!("{s:?}: use 1-64 letters, digits, '-', '_' or '.'"))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Display for SafeName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl PartialEq<str> for SafeName {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for SafeName {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
 }
 
 /// `whoami`, registering the caller first if it's an agent session that hasn't joined yet:
@@ -475,7 +511,10 @@ fn auto_register(
     let explicit = as_role
         .map(str::to_string)
         .or_else(|| std::env::var("TINCAN_ROLE").ok());
-    if explicit.as_deref().is_some_and(|r| !valid_role(r)) {
+    if explicit
+        .as_deref()
+        .is_some_and(|r| SafeName::parse(r).is_err())
+    {
         return Ok(None);
     }
     let c = caller.get();
@@ -560,8 +599,21 @@ fn auto_register(
 
 #[cfg(test)]
 mod tests {
-    use super::{match_harness_ancestry, matches_harness};
+    use super::{SafeName, match_harness_ancestry, matches_harness};
     use crate::harness;
+
+    #[test]
+    fn safe_name_bounds_and_charset() {
+        assert!(SafeName::parse("claude").is_ok());
+        assert!(SafeName::parse("worker_1.beta-2").is_ok());
+        assert!(SafeName::parse("a".repeat(64)).is_ok());
+
+        assert!(SafeName::parse("").is_err());
+        assert!(SafeName::parse("a".repeat(65)).is_err());
+        assert!(SafeName::parse("bad name").is_err());
+        assert!(SafeName::parse("../../escape").is_err());
+        assert!(SafeName::parse("*").is_err());
+    }
 
     #[test]
     fn harness_matched_by_name_or_versioned_dir() {

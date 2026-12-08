@@ -3,11 +3,12 @@
 //! (`$TINCAN_HARNESSES`, else `~/.config/tincan/harnesses.json`), so a new harness —
 //! opencode on OpenRouter, goose, aider — needs no code change.
 
+use crate::identity::SafeName;
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Profile {
-    pub name: String,
+    pub name: SafeName,
     /// Executable-name prefixes that identify the harness process when walking up the tree.
     pub process_names: Vec<String>,
     /// Env vars holding the harness's session id, first match wins.
@@ -34,7 +35,7 @@ fn strs(v: &[&str]) -> Vec<String> {
 pub fn builtins() -> Vec<Profile> {
     vec![
         Profile {
-            name: "claude".into(),
+            name: SafeName::parse("claude").expect("built-in harness name"),
             process_names: strs(&["claude"]),
             session_env: strs(&["CLAUDE_CODE_SESSION_ID"]),
             marker_env: strs(&["CLAUDECODE"]),
@@ -79,7 +80,7 @@ pub fn builtins() -> Vec<Profile> {
             pass_env: vec![],
         },
         Profile {
-            name: "codex".into(),
+            name: SafeName::parse("codex").expect("built-in harness name"),
             process_names: strs(&["codex"]),
             session_env: strs(&["CODEX_SESSION_ID", "CODEX_THREAD_ID"]),
             marker_env: strs(&["CODEX_THREAD_ID", "CODEX_SANDBOX"]),
@@ -101,7 +102,7 @@ pub fn builtins() -> Vec<Profile> {
             pass_env: vec![],
         },
         Profile {
-            name: "grok".into(),
+            name: SafeName::parse("grok").expect("built-in harness name"),
             process_names: strs(&["grok"]),
             session_env: strs(&["GROK_SESSION_ID"]),
             marker_env: strs(&["GROK_SESSION_ID"]),
@@ -204,24 +205,14 @@ fn parse(v: &Value) -> Result<Profile, String> {
             })
             .collect()
     };
-    let name = v
+    let raw_name = v
         .get("name")
         .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| "harness needs a non-empty \"name\"".to_string())?
-        .to_string();
-    if name.len() > 64
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        return Err(format!(
-            "invalid harness name {name:?}: use 1-64 letters, digits, '-', '_' or '.'"
-        ));
-    }
+        .ok_or_else(|| "harness needs a non-empty \"name\"".to_string())?;
+    let name = SafeName::parse(raw_name).map_err(|e| format!("invalid harness name {e}"))?;
     let mut process_names = list("process_names")?;
     if process_names.is_empty() {
-        process_names.push(name.clone());
+        process_names.push(name.as_str().to_string());
     }
     let launch = match v.get("launch") {
         None | Some(Value::Null) => None,
@@ -267,6 +258,8 @@ mod tests {
     #[test]
     fn parse_requires_name() {
         assert!(parse(&json!({"process_names": ["x"]})).is_err());
+        assert!(parse(&json!({"name": ""})).is_err());
+        assert!(parse(&json!({"name": "a".repeat(65)})).is_err());
         assert!(parse(&json!({"name": "../../escape"})).is_err());
     }
 }
