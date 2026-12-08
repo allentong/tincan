@@ -62,13 +62,8 @@ pub fn load() -> (Vec<Driver>, Vec<String>) {
         .iter()
         .map(|v| parse(v, true).expect("built-in driver valid"))
         .collect();
-    let path = std::env::var_os("TINCAN_DRIVERS")
-        .map(std::path::PathBuf::from)
-        .or_else(|| crate::harness::config_file("drivers.json"));
-    if let Some(path) = path
-        && let Ok(text) = std::fs::read_to_string(&path)
-    {
-        match serde_json::from_str::<Value>(&text) {
+    match crate::harness::read_optional_config(Some("TINCAN_DRIVERS"), "drivers.json") {
+        Ok(Some((path, text))) => match serde_json::from_str::<Value>(&text) {
             Ok(Value::Array(items)) => {
                 for item in &items {
                     match parse(item, false) {
@@ -82,7 +77,9 @@ pub fn load() -> (Vec<Driver>, Vec<String>) {
             }
             Ok(_) => errors.push(format!("{}: expected a JSON array", path.display())),
             Err(e) => errors.push(format!("{}: {e}", path.display())),
-        }
+        },
+        Ok(None) => {}
+        Err(e) => errors.push(e),
     }
     user.extend(out);
     (user, errors)
@@ -126,10 +123,8 @@ fn parse(v: &Value, builtin: bool) -> Result<Driver, String> {
         }
     };
     Ok(Driver {
-        detect_env: v
-            .get("detect_env")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        detect_env: crate::harness::optional_str(v, "detect_env")
+            .map_err(|e| format!("driver {name:?}: {e}"))?,
         screen,
         nudge,
         builtin,
@@ -405,6 +400,13 @@ mod tests {
         assert!(
             parse(
                 &json!({"name": "z", "nudge": [["x"]], "screen": "oops"}),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                &json!({"name": "z", "nudge": [["x"]], "detect_env": 123}),
                 false
             )
             .is_err()

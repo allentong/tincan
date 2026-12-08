@@ -164,10 +164,7 @@ fn default_team() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("LOCALAPPDATA").filter(|d| !d.is_empty()) {
         return Some(Path::new(&d).join("tincan").join("default"));
     }
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|h| Path::new(&h).join(".local/share/tincan/default"))
+    crate::harness::home().map(|h| h.join(".local/share/tincan/default"))
 }
 
 static NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
