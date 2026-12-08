@@ -501,13 +501,7 @@ fn spawn_background_check() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    #[cfg(windows)]
-    {
-        // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0000_0200 | 0x0800_0000);
-    }
+    crate::wake::detach_process_group(&mut cmd, true);
     let _ = cmd.spawn();
 }
 

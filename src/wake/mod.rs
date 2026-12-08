@@ -151,12 +151,46 @@ struct Template {
 }
 
 pub(crate) fn fill(argv: &[String], vars: &[(&str, &str)]) -> Vec<String> {
-    argv.iter()
-        .map(|a| {
-            vars.iter()
-                .fold(a.clone(), |acc, (k, v)| acc.replace(&format!("{{{k}}}"), v))
-        })
-        .collect()
+    argv.iter().map(|a| fill_one(a, vars)).collect()
+}
+
+fn fill_one(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('}') {
+            let key = &after_open[..close];
+            if let Some((_, val)) = vars.iter().find(|(k, _)| *k == key) {
+                out.push_str(val);
+                rest = &after_open[close + 1..];
+                continue;
+            }
+        }
+        out.push('{');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn detach_process_group(cmd: &mut Command, hide_window: bool) {
+    #[cfg(unix)]
+    {
+        let _ = hide_window;
+        std::os::unix::process::CommandExt::process_group(cmd, 0);
+    }
+    #[cfg(windows)]
+    {
+        // CREATE_NEW_PROCESS_GROUP (0x200), optionally with CREATE_NO_WINDOW (0x0800_0000).
+        let flags = if hide_window {
+            0x0000_0200 | 0x0800_0000
+        } else {
+            0x0000_0200
+        };
+        std::os::windows::process::CommandExt::creation_flags(cmd, flags);
+    }
 }
 
 fn exec(argv: &[String]) -> io::Result<String> {
@@ -240,10 +274,7 @@ fn run(cmd: &mut Command) -> io::Result<String> {
 }
 
 fn run_with_timeout(cmd: &mut Command, timeout: std::time::Duration) -> io::Result<String> {
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(cmd, 0);
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(cmd, 0x0000_0200);
+    detach_process_group(cmd, false);
     let stderr_log = StderrLog::open().ok();
     match stderr_log.as_ref() {
         Some(log) => match log.for_child() {
@@ -307,11 +338,14 @@ struct StderrLog {
 
 impl StderrLog {
     fn open() -> io::Result<Self> {
-        let path = std::env::temp_dir().join(format!(
-            "tincan-wake-{}-{}",
-            std::process::id(),
-            crate::store::now()
-        ));
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path =
+            std::env::temp_dir().join(format!("tincan-wake-{}-{nanos}-{seq}", std::process::id(),));
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -395,6 +429,38 @@ mod tests {
         let argv = vec!["x".into(), "{text}".into(), "-t={target}".into()];
         let out = fill(&argv, &[("text", "a; rm -rf ~"), ("target", "p1")]);
         assert_eq!(out, vec!["x", "a; rm -rf ~", "-t=p1"]);
+    }
+
+    #[test]
+    fn fill_is_single_pass_and_does_not_reexpand_values() {
+        let argv = vec!["--dir".into(), "{workspace}".into(), "{prompt}".into()];
+        let out = fill(
+            &argv,
+            &[("workspace", "/tmp/{prompt}/repo"), ("prompt", "SECRET")],
+        );
+        assert_eq!(out, vec!["--dir", "/tmp/{prompt}/repo", "SECRET"]);
+
+        let unknown = fill(
+            &["{{target}}".into(), "{unknown}".into()],
+            &[("target", "p1")],
+        );
+        assert_eq!(unknown, vec!["{p1}", "{unknown}"]);
+    }
+
+    #[test]
+    fn stderr_log_rapid_opens_do_not_collide() {
+        let logs: Vec<StderrLog> = (0..64)
+            .map(|_| StderrLog::open().expect("unique StderrLog"))
+            .collect();
+        for (i, log) in logs.into_iter().enumerate() {
+            let mut child = log.for_child().unwrap();
+            std::io::Write::write_all(&mut child, format!("err-{i}\n").as_bytes()).unwrap();
+            let head = log.read_head().unwrap();
+            assert_eq!(
+                stderr_first_line(&head).as_deref(),
+                Some(format!("err-{i}").as_str())
+            );
+        }
     }
 
     #[test]
