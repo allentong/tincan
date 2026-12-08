@@ -98,7 +98,7 @@ tincan inbox                                  # in the Codex session
 tincan reply <id> -                           # body is read from stdin
 ```
 
-**Asking an agent that isn't running.** Send to its harness name anyway. tincan starts a quick headless session (`claude -p`, `codex exec`, `grok -p`) in the team dir, and it answers and exits:
+**Asking an agent that isn't running.** Send to its harness name anyway. tincan starts a quick headless session (`claude -p`, `codex exec`, `grok -p`) in your workspace, and it answers and exits:
 
 ```sh
 tincan send codex "What does src/auth.rs do on token expiry?"   # result has "launched"
