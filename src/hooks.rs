@@ -7,7 +7,7 @@
 //!   with `--linger S`, first wait up to S seconds for replies to its own open requests.
 //! - SessionEnd: release the role.
 
-use crate::commands::{mark_told, unread_count, unregister, untold};
+use crate::commands::{is_launched, mark_told, unread_count, unregister, untold};
 use crate::error::{Code, Result, TincanError};
 use crate::harness;
 use crate::identity::{LazyCaller, Peer, me};
@@ -51,8 +51,7 @@ pub fn run(team: Option<&str>, as_role: Option<&str>, event: &str, linger: f64) 
     match event.as_str() {
         // A quick launched session answers and ends: it never waits for replies to its reply.
         "Stop" | "SubagentStop" => {
-            let launched = std::env::var("TINCAN_LAUNCHED").is_ok_and(|v| !v.is_empty());
-            stop(&conn, &me, if launched { 0.0 } else { linger }).ok()?
+            stop(&conn, &me, if is_launched() { 0.0 } else { linger }).ok()?
         }
         "PostToolUse" => {
             let new = untold(&conn, &me.role, true).ok()?;

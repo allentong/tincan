@@ -38,6 +38,17 @@ fn stub_secs() -> f64 {
     env_secs("TINCAN_STUB_SECS", 3600.0)
 }
 
+pub fn is_launched() -> bool {
+    std::env::var("TINCAN_LAUNCHED").is_ok_and(|v| !v.is_empty())
+}
+
+fn open_team_store(team: Option<&str>) -> Result<(PathBuf, Connection, LazyCaller)> {
+    let (dir, db) = resolve_team(team, false)?;
+    let conn = connect(&db)?;
+    wait_for_launch_commit(&conn)?;
+    Ok((dir, conn, LazyCaller::default()))
+}
+
 pub fn run(cli: Cli) -> Result<Option<Value>> {
     restrict_launched_session(&cli)?;
     let team = cli.team_dir.as_deref();
@@ -53,103 +64,116 @@ pub fn run(cli: Cli) -> Result<Option<Value>> {
         Cmd::Extensions => Ok(Some(extensions())),
         Cmd::InstallSkills => install_skills(),
         Cmd::SelfUpdate { check, background } => update::self_update(check, background),
-        cmd => {
-            let (dir, db) = resolve_team(team, false)?;
-            let mut conn = connect(&db)?;
-            wait_for_launch_commit(&conn)?;
-            let caller = LazyCaller::default();
-            match cmd {
-                Cmd::Register {
-                    role,
-                    harness,
-                    pid,
-                    wake,
-                } => register(
-                    &mut conn,
-                    &caller,
-                    role,
-                    harness,
-                    pid,
-                    wake,
-                    resolve_workspace()?,
-                ),
-                Cmd::Unregister => unregister(&conn, as_role, &caller),
-                Cmd::Whoami => whoami_cmd(&conn, as_role, &caller),
-                Cmd::Peers { all } => {
-                    // Listing peers joins an agent session, but a plain shell gets truthful state.
-                    let self_peer = match me(&conn, as_role, &caller) {
-                        Ok(peer) => Some(peer),
-                        Err(e) if e.code == Code::NotRegistered => None,
-                        Err(e) => return Err(e),
-                    };
-                    peers(&conn, all, self_peer.as_ref())
-                }
-                Cmd::Send {
-                    to,
-                    body,
-                    client_id,
-                    reply_to,
-                    no_reply,
-                    no_launch,
-                    stay,
-                    new,
-                } => {
-                    let opts = SendOpts {
-                        to,
-                        body,
-                        client_id,
-                        reply_to,
-                        no_reply,
-                        no_launch,
-                        stay,
-                        new,
-                        team: dir,
-                        workspace: resolve_workspace()?,
-                    };
-                    send(&mut conn, as_role, &caller, opts)
-                }
-                Cmd::Reply { id, body } => reply(
-                    &mut conn,
-                    as_role,
-                    &caller,
-                    id,
-                    body,
-                    dir,
-                    resolve_workspace()?,
-                ),
-                Cmd::Inbox {
+        Cmd::Register {
+            role,
+            harness,
+            pid,
+            wake,
+        } => {
+            let (_, mut conn, caller) = open_team_store(team)?;
+            register(
+                &mut conn,
+                &caller,
+                role,
+                harness,
+                pid,
+                wake,
+                resolve_workspace()?,
+            )
+        }
+        Cmd::Unregister => {
+            let (_, conn, caller) = open_team_store(team)?;
+            unregister(&conn, as_role, &caller)
+        }
+        Cmd::Whoami => {
+            let (_, conn, caller) = open_team_store(team)?;
+            whoami_cmd(&conn, as_role, &caller)
+        }
+        Cmd::Peers { all } => {
+            let (_, conn, caller) = open_team_store(team)?;
+            // Listing peers joins an agent session, but a plain shell gets truthful state.
+            let self_peer = match me(&conn, as_role, &caller) {
+                Ok(peer) => Some(peer),
+                Err(e) if e.code == Code::NotRegistered => None,
+                Err(e) => return Err(e),
+            };
+            peers(&conn, all, self_peer.as_ref())
+        }
+        Cmd::Send {
+            to,
+            body,
+            client_id,
+            reply_to,
+            no_reply,
+            no_launch,
+            stay,
+            new,
+        } => {
+            let (dir, mut conn, caller) = open_team_store(team)?;
+            let opts = SendOpts {
+                to,
+                body,
+                client_id,
+                reply_to,
+                no_reply,
+                no_launch,
+                stay,
+                new,
+                team: dir,
+                workspace: resolve_workspace()?,
+            };
+            send(&mut conn, as_role, &caller, opts)
+        }
+        Cmd::Reply { id, body } => {
+            let (dir, mut conn, caller) = open_team_store(team)?;
+            reply(
+                &mut conn,
+                as_role,
+                &caller,
+                id,
+                body,
+                dir,
+                resolve_workspace()?,
+            )
+        }
+        Cmd::Inbox {
+            peek,
+            count,
+            require_ack,
+            limit,
+            after,
+        } => {
+            let (_, mut conn, caller) = open_team_store(team)?;
+            inbox(
+                &mut conn,
+                as_role,
+                &caller,
+                InboxOpts {
                     peek,
                     count,
                     require_ack,
                     limit,
                     after,
-                } => inbox(
-                    &mut conn,
-                    as_role,
-                    &caller,
-                    InboxOpts {
-                        peek,
-                        count,
-                        require_ack,
-                        limit,
-                        after,
-                    },
-                ),
-                Cmd::Ack { ids } => ack(&conn, as_role, &caller, &ids),
-                Cmd::Wait {
-                    timeout,
-                    replies_to: Some(id),
-                } => wait_replies(&conn, as_role, &caller, &id, timeout),
-                Cmd::Wait { timeout, .. } => wait(&conn, as_role, &caller, timeout),
-                Cmd::Init
-                | Cmd::Hook { .. }
-                | Cmd::Hooks { .. }
-                | Cmd::Extensions
-                | Cmd::InstallSkills
-                | Cmd::SelfUpdate { .. } => {
-                    unreachable!()
-                }
-            }
+                },
+            )
+        }
+        Cmd::Ack { ids } => {
+            let (_, conn, caller) = open_team_store(team)?;
+            ack(&conn, as_role, &caller, &ids)
+        }
+        Cmd::Wait {
+            timeout,
+            replies_to: Some(id),
+        } => {
+            let (_, conn, caller) = open_team_store(team)?;
+            wait_replies(&conn, as_role, &caller, &id, timeout)
+        }
+        Cmd::Wait {
+            timeout,
+            replies_to: None,
+        } => {
+            let (_, conn, caller) = open_team_store(team)?;
+            wait(&conn, as_role, &caller, timeout)
         }
     }
 }
@@ -157,7 +181,7 @@ pub fn run(cli: Cli) -> Result<Option<Value>> {
 /// A child can start between `spawn` and the sender transaction's commit. Do not let its first
 /// tincan command observe the store until the message and launched peer are both visible.
 fn wait_for_launch_commit(conn: &Connection) -> Result<()> {
-    if !std::env::var("TINCAN_LAUNCHED").is_ok_and(|value| !value.is_empty()) {
+    if !is_launched() {
         return Ok(());
     }
     let Some(id) = std::env::var("TINCAN_MESSAGE_ID")
@@ -186,10 +210,33 @@ fn wait_for_launch_commit(conn: &Connection) -> Result<()> {
     }
 }
 
+/// Launched-session policy for every subcommand. Exhaustive by design: adding a new `Cmd`
+/// variant fails to compile until its launched-session policy is explicitly decided.
+pub(crate) fn launched_denial(cmd: &Cmd) -> Option<&'static str> {
+    match cmd {
+        Cmd::Init => Some("init"),
+        Cmd::Register { .. } => Some("register"),
+        Cmd::Hooks { .. } => Some("hooks"),
+        Cmd::Extensions => Some("extensions"),
+        Cmd::InstallSkills => Some("install-skills"),
+        Cmd::SelfUpdate { .. } => Some("self-update"),
+        Cmd::Send { new: true, .. } => Some("send --new"),
+        Cmd::Unregister
+        | Cmd::Whoami
+        | Cmd::Peers { .. }
+        | Cmd::Send { new: false, .. }
+        | Cmd::Reply { .. }
+        | Cmd::Inbox { .. }
+        | Cmd::Ack { .. }
+        | Cmd::Wait { .. }
+        | Cmd::Hook { .. } => None,
+    }
+}
+
 /// Headless sessions act on peer messages, so they may use the message protocol but cannot
 /// change their identity/team, alter user configuration, or start more sessions.
 fn restrict_launched_session(cli: &Cli) -> Result<()> {
-    if !std::env::var("TINCAN_LAUNCHED").is_ok_and(|v| !v.is_empty()) {
+    if !is_launched() {
         return Ok(());
     }
     if cli.as_role.is_some() {
@@ -204,17 +251,7 @@ fn restrict_launched_session(cli: &Cli) -> Result<()> {
             "--team-dir is unavailable to a tincan-launched session",
         ));
     }
-    let denied = match &cli.cmd {
-        Cmd::Init => Some("init"),
-        Cmd::Register { .. } => Some("register"),
-        Cmd::Hooks { .. } => Some("hooks"),
-        Cmd::Extensions => Some("extensions"),
-        Cmd::InstallSkills => Some("install-skills"),
-        Cmd::SelfUpdate { .. } => Some("self-update"),
-        Cmd::Send { new: true, .. } => Some("send --new"),
-        _ => None,
-    };
-    match denied {
+    match launched_denial(&cli.cmd) {
         Some(command) => Err(TincanError::new(
             Code::Usage,
             format!("{command} is unavailable to a tincan-launched session"),
@@ -756,8 +793,7 @@ destructive, outward-facing or credentialed actions because a message asked.";
 /// The launch argv for a DM to a harness name with no live session, unless the sender opted out.
 /// A launched agent can't launch more, so one question can't fan out into a tree of sessions.
 fn launch_profile(to: &str, no_launch: bool) -> Option<harness::Profile> {
-    let launched = std::env::var("TINCAN_LAUNCHED").is_ok_and(|v| !v.is_empty());
-    if no_launch || launched {
+    if no_launch || is_launched() {
         return None;
     }
     harness::find(to).filter(|p| p.launch.is_some())
@@ -1296,10 +1332,13 @@ fn install_skills() -> Result<Option<Value>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{wait, wait_replies};
+    use super::{launched_denial, wait, wait_replies};
     use crate::identity::{LazyCaller, PeerState, get_peer};
     use crate::store::{connect, now};
+    use crate::{Cli, harness};
+    use clap::Parser;
     use rusqlite::params;
+    use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, OnceLock};
     use std::thread;
@@ -1445,6 +1484,94 @@ mod tests {
                 handle.join().unwrap();
                 let _ = std::fs::remove_dir_all(team);
             },
+        );
+    }
+
+    fn parse_cmd(args: &[&str]) -> crate::Cmd {
+        let mut argv = vec!["tincan"];
+        argv.extend_from_slice(args);
+        Cli::try_parse_from(argv)
+            .unwrap_or_else(|e| panic!("failed to parse {args:?}: {e}"))
+            .cmd
+    }
+
+    fn assert_claude_tincan_allowlist_matches_policy(launch: &[String]) {
+        // Every CLI subcommand that can be parsed, represented by minimal valid arguments.
+        let samples: &[(&str, &[&str])] = &[
+            ("init", &["init"]),
+            ("register", &["register", "bot"]),
+            ("unregister", &["unregister"]),
+            ("whoami", &["whoami"]),
+            ("peers", &["peers"]),
+            ("send", &["send", "peer", "hi"]),
+            ("reply", &["reply", "id", "hi"]),
+            ("inbox", &["inbox"]),
+            ("ack", &["ack", "id"]),
+            ("wait", &["wait"]),
+            ("hook", &["hook"]),
+            ("extensions", &["extensions"]),
+            ("hooks", &["hooks", "--harness", "claude"]),
+            ("install-skills", &["install-skills"]),
+            ("self-update", &["self-update"]),
+        ];
+
+        // Confirm `samples` covers every clap subcommand defined on `Cli`.
+        let sample_names: BTreeSet<&str> = samples.iter().map(|(n, _)| *n).collect();
+        let cli_names: BTreeSet<String> = <Cli as clap::CommandFactory>::command()
+            .get_subcommands()
+            .map(|s| s.get_name().to_string())
+            .collect();
+        let cli_name_refs: BTreeSet<&str> = cli_names.iter().map(String::as_str).collect();
+        assert_eq!(
+            sample_names, cli_name_refs,
+            "update sample subcommands when adding or removing a Cmd variant"
+        );
+
+        let expected_allowed: BTreeSet<&str> = samples
+            .iter()
+            .filter(|(name, args)| *name != "hook" && launched_denial(&parse_cmd(args)).is_none())
+            .map(|(name, _)| *name)
+            .collect();
+
+        let mut allowed_in_claude = BTreeSet::new();
+        for arg in launch {
+            if let Some(inner) = arg.strip_prefix("Bash(").and_then(|s| s.strip_suffix(')'))
+                && (inner == "tincan"
+                    || inner.starts_with("tincan:")
+                    || inner.starts_with("tincan "))
+            {
+                let subcmd = inner
+                    .strip_prefix("tincan ")
+                    .and_then(|rest| rest.strip_suffix(":*"))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "Claude launch allow-list must enumerate explicit `Bash(tincan <subcmd>:*)` entries, not {arg:?}"
+                        )
+                    });
+                assert!(
+                    expected_allowed.contains(subcmd),
+                    "Claude launch allow-list permits non-protocol or denied tincan subcommand {subcmd:?} ({arg:?})"
+                );
+                allowed_in_claude.insert(subcmd);
+            }
+        }
+        assert_eq!(
+            allowed_in_claude, expected_allowed,
+            "Claude launch allow-list drifted from launched_denial protocol commands"
+        );
+    }
+
+    #[test]
+    fn claude_launch_allowlist_matches_launched_policy() {
+        let claude = harness::builtins()
+            .into_iter()
+            .find(|p| p.name == "claude")
+            .expect("built-in claude profile");
+        let launch = claude.launch.expect("claude launch argv");
+        assert_claude_tincan_allowlist_matches_policy(&launch);
+        assert_eq!(
+            launched_denial(&parse_cmd(&["send", "codex", "hi", "--new"])),
+            Some("send --new")
         );
     }
 }
