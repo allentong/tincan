@@ -84,11 +84,15 @@ fn is_newer(latest: &str) -> bool {
 
 /// The release asset built for this platform, as named by the release workflow.
 fn asset_name() -> Option<String> {
-    let arch = match std::env::consts::ARCH {
+    asset_name_for(std::env::consts::ARCH, std::env::consts::OS)
+}
+
+fn asset_name_for(arch: &str, os: &str) -> Option<String> {
+    let arch = match arch {
         a @ ("aarch64" | "x86_64") => a,
         _ => return None,
     };
-    let (os, ext) = match std::env::consts::OS {
+    let (os, ext) = match os {
         "macos" => ("apple-darwin", "tar.gz"),
         "linux" => ("unknown-linux-musl", "tar.gz"),
         "windows" => ("pc-windows-msvc", "zip"),
@@ -522,5 +526,41 @@ mod tests {
         assert_eq!(parse_version("1.2"), None);
         assert_eq!(parse_version("<html>"), None);
         assert!(parse_version("0.10.0") > parse_version("0.9.9"));
+    }
+
+    #[test]
+    fn release_matrix_matches_asset_name_for() {
+        let workflow = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/release.yml"),
+        )
+        .unwrap();
+        let workflow_assets: std::collections::BTreeSet<String> = workflow
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("- target:"))
+            .map(|target| {
+                let target = target.trim();
+                let ext = if target.contains("windows") {
+                    "zip"
+                } else {
+                    "tar.gz"
+                };
+                format!("tincan-{target}.{ext}")
+            })
+            .collect();
+        let updater_assets: std::collections::BTreeSet<String> = ["aarch64", "x86_64"]
+            .into_iter()
+            .flat_map(|arch| {
+                ["macos", "linux", "windows"]
+                    .into_iter()
+                    .filter_map(move |os| asset_name_for(arch, os))
+            })
+            .collect();
+        assert_eq!(workflow_assets.len(), 6);
+        assert_eq!(
+            updater_assets, workflow_assets,
+            "update::asset_name_for drifted from .github/workflows/release.yml matrix"
+        );
+        assert_eq!(asset_name_for("riscv64", "linux"), None);
+        assert_eq!(asset_name_for("x86_64", "freebsd"), None);
     }
 }
