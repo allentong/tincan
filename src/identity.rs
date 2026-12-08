@@ -353,6 +353,36 @@ impl Peer {
 
 pub const PEER_COLS: &str = "role, harness, session_key, pid, last_seen, status, wake, workspace";
 
+pub struct PeerUpsert<'a> {
+    pub role: &'a str,
+    pub harness: &'a str,
+    pub session_key: Option<&'a str>,
+    pub pid: Option<i64>,
+    pub now: f64,
+    pub wake: Option<&'a str>,
+    pub workspace: &'a str,
+}
+
+pub fn upsert_peer(conn: &Connection, peer: &PeerUpsert<'_>) -> Result<()> {
+    conn.execute(
+        "INSERT INTO peers(role, harness, session_key, pid, registered_at, last_seen, status, wake, workspace)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'active', ?6, ?7)
+         ON CONFLICT(role) DO UPDATE SET harness = excluded.harness, session_key = excluded.session_key,
+           pid = excluded.pid, registered_at = excluded.registered_at, last_seen = excluded.last_seen,
+           status = 'active', wake = excluded.wake, workspace = excluded.workspace",
+        params![
+            peer.role,
+            peer.harness,
+            peer.session_key,
+            peer.pid,
+            peer.now,
+            peer.wake,
+            peer.workspace,
+        ],
+    )?;
+    Ok(())
+}
+
 pub fn peer_from_row(r: &rusqlite::Row) -> rusqlite::Result<Peer> {
     Ok(Peer {
         role: r.get(0)?,
@@ -536,21 +566,17 @@ fn auto_register(
         }
         None => None,
     };
-    tx.execute(
-        "INSERT INTO peers(role, harness, session_key, pid, registered_at, last_seen, status, wake, workspace)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'active', ?6, ?7)
-         ON CONFLICT(role) DO UPDATE SET harness = excluded.harness, session_key = excluded.session_key,
-           pid = excluded.pid, registered_at = excluded.registered_at, last_seen = excluded.last_seen,
-           status = 'active', wake = excluded.wake, workspace = excluded.workspace",
-        params![
-            role,
+    upsert_peer(
+        &tx,
+        &PeerUpsert {
+            role: &role,
             harness,
-            c.session_key,
-            c.owner_pid,
-            t,
-            wake,
-            workspace.to_string_lossy()
-        ],
+            session_key: c.session_key.as_deref(),
+            pid: c.owner_pid,
+            now: t,
+            wake: wake.as_deref(),
+            workspace: &workspace.to_string_lossy(),
+        },
     )?;
     let peer = get_peer(&tx, &role)?;
     tx.commit()?;
@@ -616,5 +642,112 @@ mod tests {
         assert_eq!(pid, Some(10));
         assert_eq!(profile.unwrap().name, "claude");
         assert!(!nested);
+    }
+
+    #[test]
+    fn peers_schema_matches_peer_cols_and_upsert() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::SCHEMA).unwrap();
+
+        let mut stmt = conn.prepare("PRAGMA table_info(peers)").unwrap();
+        let mut table_cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        table_cols.sort();
+
+        let mut expected_cols: Vec<String> = super::PEER_COLS
+            .split(',')
+            .map(|c| c.trim().to_string())
+            .chain(["registered_at".to_string()])
+            .collect();
+        expected_cols.sort();
+        assert_eq!(
+            table_cols, expected_cols,
+            "peers table schema drifted from PEER_COLS + registered_at"
+        );
+
+        super::upsert_peer(
+            &conn,
+            &super::PeerUpsert {
+                role: "worker",
+                harness: "claude",
+                session_key: Some("sess-1"),
+                pid: Some(1234),
+                now: 100.0,
+                wake: Some("tmux:%1"),
+                workspace: "/repo/a",
+            },
+        )
+        .unwrap();
+        let first = super::get_peer(&conn, "worker").unwrap().unwrap();
+        assert_eq!(first.harness, "claude");
+        assert_eq!(first.session_key.as_deref(), Some("sess-1"));
+        assert_eq!(first.pid, Some(1234));
+        assert_eq!(first.last_seen, 100.0);
+        assert_eq!(first.status, "active");
+        assert_eq!(first.wake.as_deref(), Some("tmux:%1"));
+        assert_eq!(first.workspace, "/repo/a");
+
+        conn.execute("UPDATE peers SET status = 'gone' WHERE role = 'worker'", [])
+            .unwrap();
+
+        super::upsert_peer(
+            &conn,
+            &super::PeerUpsert {
+                role: "worker",
+                harness: "codex",
+                session_key: None,
+                pid: None,
+                now: 250.0,
+                wake: None,
+                workspace: "/repo/b",
+            },
+        )
+        .unwrap();
+        let updated = super::get_peer(&conn, "worker").unwrap().unwrap();
+        assert_eq!(updated.harness, "codex");
+        assert_eq!(updated.session_key, None);
+        assert_eq!(updated.pid, None);
+        assert_eq!(updated.last_seen, 250.0);
+        assert_eq!(updated.status, "active");
+        assert_eq!(updated.wake, None);
+        assert_eq!(updated.workspace, "/repo/b");
+        let reg_at: f64 = conn
+            .query_row(
+                "SELECT registered_at FROM peers WHERE role = 'worker'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reg_at, 250.0);
+    }
+
+    #[test]
+    fn peers_table_has_single_upsert_site() {
+        let needle = concat!("INSERT INTO ", "peers");
+        let mut sites = vec![];
+        fn walk(dir: &std::path::Path, needle: &str, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, needle, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let count = text.matches(needle).count();
+                    for _ in 0..count {
+                        out.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        walk(&src_dir, needle, &mut sites);
+        assert_eq!(
+            sites.len(),
+            1,
+            "all peers writes must go through identity::upsert_peer; found {sites:?}"
+        );
     }
 }
