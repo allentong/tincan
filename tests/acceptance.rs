@@ -2798,3 +2798,44 @@ fn self_update_downloads_the_version_it_checked() {
     assert_eq!(version_of(&exe), "tincan 9.9.9");
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn invalid_duration_env_vars_fall_back_to_safe_defaults() {
+    let mut t = Team::new();
+    t.reg("claude", "claude");
+    t.reg("grok", "grok");
+    t.run(&["--as", "claude", "send", "grok", "leased"]);
+
+    // Non-finite or negative TINCAN_LEASE_SECS must fall back to the default lease instead of
+    // turning lease_until into SQL NULL or a past timestamp.
+    for bad in ["NaN", "inf", "-inf", "-60"] {
+        let env = [("TINCAN_LEASE_SECS", bad)];
+        let got = t.env(&["--as", "grok", "inbox", "--require-ack"], &env).1;
+        assert_eq!(msgs(&got).len(), 1, "bad={bad}: {got}");
+        assert!(
+            msgs(&t.env(&["--as", "grok", "inbox"], &env).1).is_empty(),
+            "TINCAN_LEASE_SECS={bad} broke leasing"
+        );
+        // Reset lease so the next iteration can lease the same message.
+        t.db()
+            .execute("UPDATE deliveries SET lease_until = NULL", [])
+            .unwrap();
+    }
+
+    // Infinite TINCAN_HEARTBEAT_TTL_SECS must not keep a long-expired heartbeat peer active.
+    t.run(&["register", "bot", "--harness", "codex", "--pid", "0"]);
+    t.db()
+        .execute("UPDATE peers SET last_seen = 0 WHERE role = 'bot'", [])
+        .unwrap();
+    let (_, all) = t.env(&["peers", "--all"], &[("TINCAN_HEARTBEAT_TTL_SECS", "inf")]);
+    let bot = all["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["role"] == "bot")
+        .unwrap();
+    assert_eq!(
+        bot["state"], "stale",
+        "TINCAN_HEARTBEAT_TTL_SECS=inf kept an expired peer active"
+    );
+}

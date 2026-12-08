@@ -179,10 +179,8 @@ fn fail(e: TincanError) -> ! {
 
 /// Durations must be finite and non-negative: a NaN deadline would never pass.
 fn seconds(s: &str) -> std::result::Result<f64, String> {
-    match s.parse::<f64>() {
-        Ok(v) if v.is_finite() && v >= 0.0 => Ok(v),
-        _ => Err(format!("{s:?} is not a non-negative number of seconds")),
-    }
+    store::parse_non_negative_secs(s)
+        .ok_or_else(|| format!("{s:?} is not a non-negative number of seconds"))
 }
 
 fn inbox_limit(s: &str) -> std::result::Result<usize, String> {

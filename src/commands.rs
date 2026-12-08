@@ -2,7 +2,10 @@ use crate::error::{Code, Result, TincanError};
 use crate::identity::{
     self, LazyCaller, PEER_COLS, Peer, PeerState, me, peer_from_row, touch, whoami,
 };
-use crate::store::{connect, create_private_file, now, resolve_team, resolve_workspace};
+use crate::store::{
+    connect, create_private_file, env_non_negative_secs as env_secs, now, resolve_team,
+    resolve_workspace,
+};
 use crate::{Cli, Cmd, harness, hooks, update, wake};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde_json::{Value, json};
@@ -15,13 +18,6 @@ pub const MAX_PENDING_PER_RECIPIENT: i64 = 512;
 pub const MAX_PENDING_PER_SENDER: i64 = 1024;
 const WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 const EXIT_SETTLEMENT: std::time::Duration = std::time::Duration::from_millis(500);
-
-fn env_secs(name: &str, default: f64) -> f64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(default)
-}
 
 /// How long `inbox` holds a message before handing it out again.
 fn lease_secs() -> f64 {

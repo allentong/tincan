@@ -1,6 +1,6 @@
 use crate::error::{Code, Result, TincanError};
 use crate::harness::{self, Profile};
-use crate::store::now;
+use crate::store::{env_positive_secs, now};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::cell::OnceCell;
 
@@ -9,20 +9,12 @@ pub const HEARTBEAT_TTL_SECS: f64 = 15.0 * 60.0;
 /// Waiting peers refresh `last_seen` at most this often during `wait` / `wait --replies-to` and hooks.
 pub const HEARTBEAT_REFRESH_SECS: f64 = 60.0;
 
-fn env_secs(name: &str, default: f64) -> f64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .filter(|&v| v > 0.0)
-        .unwrap_or(default)
-}
-
 pub(crate) fn heartbeat_ttl_secs() -> f64 {
-    env_secs("TINCAN_HEARTBEAT_TTL_SECS", HEARTBEAT_TTL_SECS)
+    env_positive_secs("TINCAN_HEARTBEAT_TTL_SECS", HEARTBEAT_TTL_SECS)
 }
 
 pub(crate) fn heartbeat_refresh_secs() -> f64 {
-    env_secs("TINCAN_HEARTBEAT_REFRESH_SECS", HEARTBEAT_REFRESH_SECS)
+    env_positive_secs("TINCAN_HEARTBEAT_REFRESH_SECS", HEARTBEAT_REFRESH_SECS)
 }
 
 /// What this invocation can learn about the harness that launched it.
