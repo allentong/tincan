@@ -9,6 +9,7 @@ mod hooks;
 mod identity;
 mod store;
 mod update;
+mod wait;
 mod wake;
 
 use clap::{Parser, Subcommand};

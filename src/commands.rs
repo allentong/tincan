@@ -13,8 +13,6 @@ pub const MAX_BODY: usize = 8 * 1024;
 pub const MAX_HOPS: i64 = 8;
 pub const MAX_PENDING_PER_RECIPIENT: i64 = 512;
 pub const MAX_PENDING_PER_SENDER: i64 = 1024;
-const WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
-const EXIT_SETTLEMENT: std::time::Duration = std::time::Duration::from_millis(500);
 
 fn env_secs(name: &str, default: f64) -> f64 {
     std::env::var(name)
@@ -1104,7 +1102,7 @@ fn wait(
 ) -> Result<Option<Value>> {
     let me = me(conn, as_role, caller)?;
     let deadline = now() + timeout;
-    let mut last_refresh = me.last_seen;
+    let mut heartbeat = crate::wait::HeartbeatRefresher::new(&me.role, me.last_seen);
     // A session started with --stay serves the session that started it, and ends with it.
     let lead = std::env::var("TINCAN_LEAD").ok().filter(|l| !l.is_empty());
     loop {
@@ -1123,11 +1121,8 @@ fn wait(
                 json!({"ok": true, "role": me.role, "unread": n, "timed_out": n == 0}),
             ));
         }
-        let t = now();
-        if t - last_refresh >= identity::heartbeat_refresh_secs() && touch(conn, &me.role).is_ok() {
-            last_refresh = t;
-        }
-        std::thread::sleep(WAIT_POLL_INTERVAL);
+        heartbeat.maybe_refresh(conn, now());
+        std::thread::sleep(crate::wait::POLL_INTERVAL);
     }
 }
 
@@ -1157,8 +1152,9 @@ fn wait_replies(
     }
     let recipients: Vec<String> = serde_json::from_str(&recipients).unwrap_or_default();
     let deadline = now() + timeout;
-    let mut last_refresh = me.last_seen;
-    let mut inactive_since = std::collections::HashMap::new();
+    let started = std::time::Instant::now();
+    let mut heartbeat = crate::wait::HeartbeatRefresher::new(&me.role, me.last_seen);
+    let mut gatherer = crate::wait::ReplyGatherer::new(recipients, crate::wait::EXIT_SETTLEMENT);
     loop {
         let all_peers: Vec<Peer> = conn
             .prepare(&format!("SELECT {PEER_COLS} FROM peers"))?
@@ -1173,43 +1169,16 @@ fn wait_replies(
             .prepare("SELECT DISTINCT sender FROM messages WHERE reply_to = ?1")?
             .query_map([id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        let replied_set: std::collections::HashSet<&str> =
-            replied.iter().map(String::as_str).collect();
-        let checked_at = std::time::Instant::now();
-        let deadline_reached = now() >= deadline;
-        let mut waiting = vec![];
-        let mut ended = vec![];
-        for recipient in recipients
-            .iter()
-            .filter(|recipient| !replied_set.contains(recipient.as_str()))
-        {
-            if alive.contains(recipient) {
-                inactive_since.remove(recipient);
-                waiting.push(recipient.clone());
-                continue;
-            }
-
-            let since = inactive_since
-                .entry(recipient.clone())
-                .or_insert(checked_at);
-            if deadline_reached || checked_at.duration_since(*since) >= EXIT_SETTLEMENT {
-                ended.push(recipient.clone());
-            } else {
-                waiting.push(recipient.clone());
-            }
-        }
-        if waiting.is_empty() || deadline_reached {
+        let step = gatherer.step(started.elapsed(), now() >= deadline, &alive, &replied);
+        if step.done {
             touch(conn, &me.role)?;
-            return Ok(Some(
-                json!({"ok": true, "role": me.role, "id": id, "replied": replied,
-                                  "waiting": waiting, "ended": ended, "timed_out": !waiting.is_empty()}),
-            ));
+            return Ok(Some(json!({
+                "ok": true, "role": me.role, "id": id, "replied": step.replied,
+                "waiting": step.waiting, "ended": step.ended, "timed_out": step.timed_out
+            })));
         }
-        let t = now();
-        if t - last_refresh >= identity::heartbeat_refresh_secs() && touch(conn, &me.role).is_ok() {
-            last_refresh = t;
-        }
-        std::thread::sleep(WAIT_POLL_INTERVAL);
+        heartbeat.maybe_refresh(conn, now());
+        std::thread::sleep(crate::wait::POLL_INTERVAL);
     }
 }
 
