@@ -1296,10 +1296,13 @@ fn install_skills() -> Result<Option<Value>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{wait, wait_replies};
+    use super::{SKILLS, wait, wait_replies};
+    use crate::Cli;
     use crate::identity::{LazyCaller, PeerState, get_peer};
     use crate::store::{connect, now};
+    use clap::CommandFactory;
     use rusqlite::params;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, OnceLock};
     use std::thread;
@@ -1445,6 +1448,123 @@ mod tests {
                 handle.join().unwrap();
                 let _ = std::fs::remove_dir_all(team);
             },
+        );
+    }
+
+    #[test]
+    fn bundled_skills_match_skills_directory() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
+        let mut on_disk = BTreeSet::new();
+        for entry in std::fs::read_dir(&root).expect("read skills/") {
+            let entry = entry.expect("skills/ entry");
+            if entry.path().join("SKILL.md").is_file() {
+                on_disk.insert(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        let bundled: BTreeSet<String> =
+            SKILLS.iter().map(|(name, _)| (*name).to_string()).collect();
+        assert_eq!(
+            bundled, on_disk,
+            "commands::SKILLS drifted from skills/*/SKILL.md on disk"
+        );
+    }
+
+    fn extract_tincan_invocations(markdown: &str) -> Vec<String> {
+        let mut out = vec![];
+        let mut in_fence = false;
+        for line in markdown.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("```") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence {
+                if let Some(cmd) = trimmed.strip_prefix("tincan ") {
+                    out.push(cmd.to_string());
+                }
+                continue;
+            }
+            let mut rest = line;
+            while let Some((_, after_open)) = rest.split_once('`') {
+                let Some((span, after_close)) = after_open.split_once('`') else {
+                    break;
+                };
+                for part in span.split("&&") {
+                    if let Some(cmd) = part.trim().strip_prefix("tincan ") {
+                        out.push(cmd.to_string());
+                    }
+                }
+                rest = after_close;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn skill_docs_reference_only_real_cli_subcommands_and_flags() {
+        let cli = Cli::command();
+        let global_flags: BTreeSet<String> = cli
+            .get_arguments()
+            .filter_map(|a| a.get_long().map(|l| format!("--{l}")))
+            .collect();
+        let subcommands: BTreeMap<String, BTreeSet<String>> = cli
+            .get_subcommands()
+            .map(|sub| {
+                let flags = sub
+                    .get_arguments()
+                    .filter_map(|a| a.get_long().map(|l| format!("--{l}")))
+                    .collect();
+                (sub.get_name().to_string(), flags)
+            })
+            .collect();
+
+        let mut checked = 0usize;
+        for (skill_name, markdown) in SKILLS {
+            for invocation in extract_tincan_invocations(markdown) {
+                let before_comment = invocation.split('#').next().unwrap_or("").trim();
+                let mut tokens = before_comment.split_whitespace().peekable();
+                // Skip global flags placed before the subcommand (e.g. `tincan --as lead send ...`).
+                while let Some(&tok) = tokens.peek() {
+                    if !tok.starts_with("--") {
+                        break;
+                    }
+                    let flag = tok.split('=').next().unwrap_or(tok);
+                    assert!(
+                        global_flags.contains(flag),
+                        "skills/{skill_name}/SKILL.md references unknown global flag {flag:?} in `tincan {invocation}`"
+                    );
+                    tokens.next();
+                    if !tok.contains('=') {
+                        tokens.next();
+                    }
+                }
+                let Some(subcmd) = tokens.next() else {
+                    continue;
+                };
+                let valid_flags = subcommands.get(subcmd).unwrap_or_else(|| {
+                    panic!(
+                        "skills/{skill_name}/SKILL.md references unknown subcommand {subcmd:?} in `tincan {invocation}`"
+                    )
+                });
+                for tok in tokens {
+                    if tok.starts_with("--") {
+                        let flag = tok
+                            .split('=')
+                            .next()
+                            .unwrap_or(tok)
+                            .trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+                        assert!(
+                            valid_flags.contains(flag) || global_flags.contains(flag),
+                            "skills/{skill_name}/SKILL.md references unknown flag {flag:?} for `tincan {subcmd}` in `tincan {invocation}`"
+                        );
+                    }
+                }
+                checked += 1;
+            }
+        }
+        assert!(
+            checked > 0,
+            "expected to verify tincan commands in SKILL.md"
         );
     }
 }
