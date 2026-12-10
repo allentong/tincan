@@ -216,10 +216,11 @@ impl Team {
     }
 
     fn db(&self) -> rusqlite::Connection {
+        let dir = std::fs::canonicalize(&self.dir).unwrap();
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
             | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
             | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        rusqlite::Connection::open_with_flags(self.dir.join(".tincan/tincan.db"), flags).unwrap()
+        rusqlite::Connection::open_with_flags(dir.join(".tincan/tincan.db"), flags).unwrap()
     }
 
     fn db_strings(&self, sql: &str) -> Vec<String> {
