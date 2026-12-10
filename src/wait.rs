@@ -110,7 +110,7 @@ impl ReplyGatherer {
 #[cfg(test)]
 mod tests {
     use super::{EXIT_SETTLEMENT, GatherStep, ReplyGatherer};
-    use crate::identity::{PeerState, get_peer};
+    use crate::identity::{PeerState, PeerUpsert, get_peer, upsert_peer};
     use crate::store::{connect, now};
     use rusqlite::params;
     use std::collections::HashSet;
@@ -371,10 +371,17 @@ mod tests {
         let stale = now() - 10.0;
         let t = now();
         let conn = connect(&db).unwrap();
-        conn.execute(
-            "INSERT INTO peers(role, harness, session_key, pid, registered_at, last_seen, status, wake, workspace)
-             VALUES ('lead', 'claude', NULL, NULL, ?1, ?1, 'active', NULL, '/tmp')",
-            params![stale],
+        upsert_peer(
+            &conn,
+            &PeerUpsert {
+                role: "lead",
+                harness: "claude",
+                session_key: None,
+                pid: None,
+                now: stale,
+                wake: None,
+                workspace: "/tmp",
+            },
         )
         .unwrap();
         conn.execute(
