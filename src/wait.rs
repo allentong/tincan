@@ -360,8 +360,13 @@ mod tests {
                 .as_nanos()
         );
         let team = std::env::temp_dir().join(unique);
-        std::fs::create_dir_all(team.join(".tincan")).unwrap();
-        let db = team.join(".tincan/tincan.db");
+        let tincan_dir = team.join(".tincan");
+        std::fs::create_dir_all(&tincan_dir).unwrap();
+        // Same as resolve_team: canonicalize before connect so OPEN_NOFOLLOW is not tripped
+        // by macOS /var -> /private/var (store.rs).
+        let db = std::fs::canonicalize(&tincan_dir)
+            .unwrap()
+            .join("tincan.db");
 
         let stale = now() - 10.0;
         let t = now();
