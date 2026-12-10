@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "rusqlite::Connection::open", reason = "use crate::store::connect so SQLite opens with SQLITE_OPEN_NOFOLLOW, busy_timeout, and private permissions" },
+    { path = "std::fs::File::create", reason = "use crate::store::create_private_file (or OpenOptions with O_NOFOLLOW) so private files never follow symlinks or create world-readable output" },
+]

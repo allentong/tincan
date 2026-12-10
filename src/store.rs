@@ -84,15 +84,7 @@ pub fn resolve_team(flag: Option<&str>, init: bool) -> Result<(PathBuf, PathBuf)
         Ok(meta) if is_plain_dir(&meta) => {
             harden_dir(&tincan_dir).map_err(|e| TincanError::new(Code::NoTeam, e.to_string()))?
         }
-        Ok(_) => {
-            return Err(TincanError::new(
-                Code::NoTeam,
-                format!(
-                    "refusing team store {}: .tincan must be a real directory, not a symlink, reparse point, or file",
-                    tincan_dir.display()
-                ),
-            ));
-        }
+        Ok(_) => return Err(refuse_team_store(&tincan_dir)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             create_private_dir(&tincan_dir)
                 .and_then(|_| std::fs::write(tincan_dir.join(".gitignore"), "*\n"))
@@ -143,15 +135,7 @@ fn find_upwards(start: &Path) -> Result<Option<PathBuf>> {
         let candidate = dir.join(".tincan");
         match std::fs::symlink_metadata(&candidate) {
             Ok(meta) if is_plain_dir(&meta) => return Ok(Some(dir.to_path_buf())),
-            Ok(_) => {
-                return Err(TincanError::new(
-                    Code::NoTeam,
-                    format!(
-                        "refusing team store {}: .tincan must be a real directory, not a symlink, reparse point, or file",
-                        candidate.display()
-                    ),
-                ));
-            }
+            Ok(_) => return Err(refuse_team_store(&candidate)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(TincanError::new(Code::NoTeam, e.to_string())),
         }
@@ -257,19 +241,32 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     b.create(dir)
 }
 
-fn is_plain_dir(meta: &std::fs::Metadata) -> bool {
-    meta.file_type().is_dir() && !meta.file_type().is_symlink() && {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-        }
-        #[cfg(not(windows))]
-        {
-            true
-        }
+fn refuse_team_store(path: &Path) -> TincanError {
+    TincanError::new(
+        Code::NoTeam,
+        format!(
+            "refusing team store {}: .tincan must be a real directory, not a symlink, reparse point, or file",
+            path.display()
+        ),
+    )
+}
+
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn is_plain_dir(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_dir() && !meta.file_type().is_symlink() && !is_reparse_point(meta)
 }
 
 fn harden_dir(dir: &Path) -> std::io::Result<()> {
@@ -289,7 +286,7 @@ fn harden_file(path: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+    if !meta.file_type().is_file() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
         return Err(std::io::Error::other(format!(
             "refusing non-regular private file {}",
             path.display()
@@ -313,17 +310,13 @@ pub fn create_private_file(path: &Path) -> std::io::Result<File> {
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     #[cfg(windows)]
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if meta.file_type().is_symlink()
-            || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        {
-            return Err(std::io::Error::other(format!(
-                "refusing reparse point {}",
-                path.display()
-            )));
-        }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || is_reparse_point(&meta))
+    {
+        return Err(std::io::Error::other(format!(
+            "refusing reparse point {}",
+            path.display()
+        )));
     }
     let file = options.open(path)?;
     #[cfg(unix)]
@@ -336,7 +329,51 @@ pub fn create_private_file(path: &Path) -> std::io::Result<File> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_non_negative_secs, parse_positive_secs};
+    use super::{harden_file, parse_non_negative_secs, parse_positive_secs};
+
+    #[test]
+    fn harden_file_handles_missing_regular_and_non_regular_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "tincan-harden-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(harden_file(&dir.join("missing")).is_ok());
+        assert!(harden_file(&dir).is_err());
+
+        let file = dir.join("secret");
+        std::fs::write(&file, "x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert!(harden_file(&file).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(harden_file(&link).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn duration_parsers_reject_non_finite_and_out_of_range_values() {
