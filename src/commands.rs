@@ -281,21 +281,17 @@ fn register(
         }
     }
     let t = now();
-    tx.execute(
-        "INSERT INTO peers(role, harness, session_key, pid, registered_at, last_seen, status, wake, workspace)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'active', ?6, ?7)
-         ON CONFLICT(role) DO UPDATE SET harness = excluded.harness, session_key = excluded.session_key,
-           pid = excluded.pid, registered_at = excluded.registered_at, last_seen = excluded.last_seen,
-           status = 'active', wake = excluded.wake, workspace = excluded.workspace",
-        params![
-            role,
-            harness,
-            caller.session_key,
+    identity::upsert_peer(
+        &tx,
+        &identity::PeerUpsert {
+            role: &role,
+            harness: &harness,
+            session_key: caller.session_key.as_deref(),
             pid,
-            t,
-            wake,
-            workspace.to_string_lossy()
-        ],
+            now: t,
+            wake: wake.as_deref(),
+            workspace: &workspace.to_string_lossy(),
+        },
     )?;
     // One role per session: taking a new name (say, after auto-registration) releases the old one.
     tx.execute(
@@ -700,14 +696,17 @@ fn send(
                 "DELETE FROM deliveries WHERE recipient = ?1 AND message_id != ?2",
                 params![role, id],
             )?;
-            tx.execute(
-                "INSERT INTO peers(role, harness, session_key, pid, registered_at, last_seen, status, wake, workspace)
-                 VALUES (?1, ?2, NULL, ?3, ?4, ?4, 'active', NULL, ?5)
-                 ON CONFLICT(role) DO UPDATE SET harness = excluded.harness, session_key = NULL,
-                   pid = excluded.pid, registered_at = excluded.registered_at,
-                   last_seen = excluded.last_seen, status = 'active', wake = NULL,
-                   workspace = excluded.workspace",
-                params![role, o.to, pid, t, o.workspace.to_string_lossy()],
+            identity::upsert_peer(
+                &tx,
+                &identity::PeerUpsert {
+                    role,
+                    harness: &o.to,
+                    session_key: None,
+                    pid: Some(pid.into()),
+                    now: t,
+                    wake: None,
+                    workspace: &o.workspace.to_string_lossy(),
+                },
             )?;
             Some(
                 json!({"role": role, "pid": pid, "log": log, "workspace": o.workspace,
@@ -1363,14 +1362,20 @@ mod tests {
             || {
                 let (team, db) = temp_store();
                 let stale = now() - 10.0;
-                connect(&db)
-                    .unwrap()
-                    .execute(
-                        "INSERT INTO peers(role, harness, session_key, pid, registered_at, last_seen, status, wake, workspace)
-                         VALUES (?1, ?2, NULL, NULL, ?3, ?3, 'active', NULL, ?4)",
-                        params!["bot", "claude", stale, "/tmp"],
-                    )
-                    .unwrap();
+                let conn = connect(&db).unwrap();
+                crate::identity::upsert_peer(
+                    &conn,
+                    &crate::identity::PeerUpsert {
+                        role: "bot",
+                        harness: "claude",
+                        session_key: None,
+                        pid: None,
+                        now: stale,
+                        wake: None,
+                        workspace: "/tmp",
+                    },
+                )
+                .unwrap();
                 let db_wait = db.clone();
                 let team_wait = team.clone();
                 let handle = thread::spawn(move || {
@@ -1406,17 +1411,36 @@ mod tests {
                 let t = now();
                 let pid = i64::from(std::process::id());
                 let conn = connect(&db).unwrap();
-                conn.execute(
-                    "INSERT INTO peers(role, harness, session_key, pid, registered_at, last_seen, status, wake, workspace)
-                     VALUES ('lead', 'claude', NULL, NULL, ?1, ?1, 'active', NULL, '/tmp'),
-                            ('r1', 'codex', NULL, ?2, ?1, ?1, 'active', NULL, '/tmp')",
-                    params![stale, pid],
+                crate::identity::upsert_peer(
+                    &conn,
+                    &crate::identity::PeerUpsert {
+                        role: "lead",
+                        harness: "claude",
+                        session_key: None,
+                        pid: None,
+                        now: stale,
+                        wake: None,
+                        workspace: "/tmp",
+                    },
+                )
+                .unwrap();
+                crate::identity::upsert_peer(
+                    &conn,
+                    &crate::identity::PeerUpsert {
+                        role: "r1",
+                        harness: "codex",
+                        session_key: None,
+                        pid: Some(pid),
+                        now: stale,
+                        wake: None,
+                        workspace: "/tmp",
+                    },
                 )
                 .unwrap();
                 conn.execute(
                     "INSERT INTO messages(id, sender, client_id, kind, body, reply_to, hop, no_reply, created_at, recipients)
                      VALUES ('m1', 'lead', NULL, 'dm', 'q', NULL, 0, 0, ?1, '[\"r1\"]')",
-                    [t],
+                    params![t],
                 )
                 .unwrap();
                 let db_wait = db.clone();
