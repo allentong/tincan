@@ -146,6 +146,13 @@ pub(crate) fn stop(conn: &Connection, me: &Peer, linger: f64) -> Result<Option<V
     }
 }
 
+/// Plugin hook definitions, embedded so the Claude Code plugin and `tincan hooks` never drift.
+const HOOKS_CONFIG_JSON: &str = include_str!("../hooks/hooks.json");
+
+fn bundled_config() -> Value {
+    serde_json::from_str(HOOKS_CONFIG_JSON).expect("bundled hooks/hooks.json must be valid JSON")
+}
+
 /// `tincan hooks --harness NAME`: the hook config to merge into that harness's settings.
 pub fn config(name: &str) -> Result<Option<Value>> {
     let profile = harness::find(name)
@@ -158,20 +165,77 @@ pub fn config(name: &str) -> Result<Option<Value>> {
             ),
         ));
     };
-    let command = |args: &str| {
-        format!(
-            "PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\"; command -v tincan >/dev/null 2>&1 && tincan hook {args} || true"
-        )
-    };
-    let entry = |cmd: String, timeout: u32| json!([{"hooks": [{"type": "command", "command": cmd, "timeout": timeout}]}]);
-    let hooks = json!({
-        "SessionStart": entry(command("--event SessionStart"), 10),
-        "UserPromptSubmit": entry(command("--event UserPromptSubmit"), 10),
-        "PostToolUse": entry(command("--event PostToolUse"), 10),
-        "Stop": entry(command("--event Stop --linger 120"), 150),
-        "SessionEnd": entry(command("--event SessionEnd"), 1),
-    });
     Ok(Some(
-        json!({"ok": true, "harness": name, "file": file, "config": {"hooks": hooks}}),
+        json!({"ok": true, "harness": name, "file": file, "config": bundled_config()}),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXPECTED_EVENTS: &[&str] = &[
+        "SessionStart",
+        "UserPromptSubmit",
+        "PostToolUse",
+        "Stop",
+        "SessionEnd",
+    ];
+    const PATH_PREFIX: &str = "PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\"; command -v tincan >/dev/null 2>&1 && tincan hook --event ";
+
+    fn assert_valid_hooks_config(config: &Value) {
+        let hooks = config["hooks"]
+            .as_object()
+            .expect("hooks config must contain a top-level \"hooks\" object");
+        let mut actual: Vec<&str> = hooks.keys().map(String::as_str).collect();
+        actual.sort_unstable();
+        let mut expected = EXPECTED_EVENTS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(actual, expected, "hooks.json events mismatch");
+
+        for &event in EXPECTED_EVENTS {
+            let entries = hooks[event]
+                .as_array()
+                .expect("hook event must map to an array");
+            assert!(!entries.is_empty(), "{event} must define at least one hook");
+            for group in entries {
+                let inner = group["hooks"]
+                    .as_array()
+                    .expect("hook group must contain a \"hooks\" array");
+                assert!(!inner.is_empty(), "{event} group must not be empty");
+                for hook in inner {
+                    assert_eq!(hook["type"].as_str(), Some("command"), "{event}: {hook}");
+                    let cmd = hook["command"]
+                        .as_str()
+                        .expect("command hook must have a string \"command\"");
+                    assert!(
+                        cmd.starts_with(&format!("{PATH_PREFIX}{event}")),
+                        "{event} command must prepend owner-controlled dirs before $PATH and guard on command -v: {cmd}"
+                    );
+                    assert!(
+                        cmd.ends_with(" || true"),
+                        "{event} command must never fail the turn: {cmd}"
+                    );
+                    assert!(
+                        hook["timeout"].as_u64().is_some_and(|t| t > 0),
+                        "{event} command must set a positive timeout: {hook}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bundled_hooks_json_is_valid_and_matches_cli_output() {
+        let bundled = bundled_config();
+        assert_valid_hooks_config(&bundled);
+
+        let cli = config("claude")
+            .expect("claude profile must resolve")
+            .expect("hooks config must return JSON");
+        assert_eq!(
+            cli["config"], bundled,
+            "`tincan hooks` output must match hooks/hooks.json"
+        );
+    }
 }
