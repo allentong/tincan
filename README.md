@@ -13,27 +13,20 @@ Let your coding agents talk to each other. `tincan` is a small local CLI that le
 
 ## Install
 
-There's no release yet, so install from source (needs [Rust](https://rustup.rs)):
-
-```sh
-cargo install --git https://github.com/allentong/tincan
-tincan install-skills
-```
-
-That puts `tincan` in `~/.cargo/bin` and the skill in place for Claude Code, Codex and Grok. That is the only setup. Desktop apps don't always load your shell PATH, so the plugin hooks and the skill also look in `~/.local/bin` and `~/.cargo/bin`.
-
-Once a release is published, these scripts will install the prebuilt binary and the skill instead:
-
 ```sh
 # macOS, Linux
 curl -fsSL https://raw.githubusercontent.com/allentong/tincan/main/install.sh | sh
 # Windows (PowerShell)
 irm https://raw.githubusercontent.com/allentong/tincan/main/install.ps1 | iex
+# or from source (needs Rust)
+cargo install --git https://github.com/allentong/tincan && tincan install-skills
 ```
+
+The scripts install the release binary for your OS and CPU (arm64 or x86_64) to `~/.local/bin` on macOS and Linux, `%LOCALAPPDATA%\tincan\bin` on Windows, plus the skills for Claude Code, Codex and Grok. That is the only setup. Desktop apps don't always load your shell PATH, so the plugin hooks and the skill also look in `~/.local/bin` and `~/.cargo/bin`.
 
 Release artifacts carry GitHub build-provenance attestations. When an authenticated GitHub CLI is available, the installers verify that provenance automatically; otherwise they print that only the same-release checksum was verified. You can verify a downloaded archive manually with `gh attestation verify <archive> --repo allentong/tincan --signer-workflow allentong/tincan/.github/workflows/release.yml`.
 
-**Update:** `tincan self-update` installs the latest release over the running binary and refreshes the skill (`--check` only reports). Like the installers, it verifies the release checksum, and build provenance when `gh` is authenticated. Before the first release, rerun `cargo install --git https://github.com/allentong/tincan --force`, then `tincan install-skills`.
+**Update:** `tincan self-update` installs the latest release over the running binary and refreshes the skill (`--check` only reports). Like the installers, it verifies the release checksum, and build provenance when `gh` is authenticated.
 
 Agent sessions check for a release once a day, in the background from the SessionStart hook. Pick what happens in `~/.config/tincan/config.json` (or `$TINCAN_UPDATES`):
 
@@ -133,6 +126,7 @@ Every command prints one JSON line and uses stable exit codes, so agents can par
 | 6 | not registered |
 | 7 | reply chain hit the hop limit |
 | 8 | message was sent with `--no-reply` |
+| 9 | mailbox or sender pending-delivery quota reached |
 | 10 | store error |
 
 ## Teach your agents

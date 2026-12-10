@@ -97,3 +97,95 @@ impl From<rusqlite::Error> for TincanError {
 }
 
 pub type Result<T> = std::result::Result<T, TincanError>;
+
+#[cfg(test)]
+mod tests {
+    use super::Code;
+    use std::collections::BTreeSet;
+
+    const ALL_CODES: &[Code] = &[
+        Code::Usage,
+        Code::NoTeam,
+        Code::PeerUnavailable,
+        Code::TooLarge,
+        Code::RoleTaken,
+        Code::NotRegistered,
+        Code::HopLimit,
+        Code::ReplyNotWanted,
+        Code::MailboxFull,
+        Code::Store,
+    ];
+
+    fn assert_in_all(code: Code) {
+        assert!(ALL_CODES.contains(&code), "{code:?} missing from ALL_CODES");
+    }
+
+    #[test]
+    fn code_all_is_exhaustive() {
+        let mut seen = BTreeSet::new();
+        for &code in ALL_CODES {
+            assert!(
+                seen.insert(code.as_str()),
+                "duplicate {code:?} in ALL_CODES"
+            );
+            match code {
+                Code::Usage
+                | Code::NoTeam
+                | Code::PeerUnavailable
+                | Code::TooLarge
+                | Code::RoleTaken
+                | Code::NotRegistered
+                | Code::HopLimit
+                | Code::ReplyNotWanted
+                | Code::MailboxFull
+                | Code::Store => {}
+            }
+        }
+        // Adding a new `Code` variant fails to compile above until listed here and in `ALL_CODES`.
+        for code in [
+            Code::Usage,
+            Code::NoTeam,
+            Code::PeerUnavailable,
+            Code::TooLarge,
+            Code::RoleTaken,
+            Code::NotRegistered,
+            Code::HopLimit,
+            Code::ReplyNotWanted,
+            Code::MailboxFull,
+            Code::Store,
+        ] {
+            assert_in_all(code);
+        }
+    }
+
+    #[test]
+    fn readme_exit_table_documents_every_code() {
+        let readme = include_str!("../README.md");
+        let mut lines = readme.lines();
+        assert!(
+            lines.any(|line| line.trim() == "| Exit | Meaning |"),
+            "README.md is missing the `| Exit | Meaning |` table"
+        );
+        // Skip the markdown separator row (`| --- | --- |`).
+        let _ = lines.next();
+        let mut documented = BTreeSet::new();
+        for line in lines {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('|') {
+                break;
+            }
+            let first_cell = trimmed.split('|').nth(1).unwrap_or("").trim();
+            let exit: i32 = first_cell.parse().unwrap_or_else(|e| {
+                panic!("non-integer exit code {first_cell:?} in README.md table: {e}")
+            });
+            documented.insert(exit);
+        }
+
+        let mut expected: BTreeSet<i32> = ALL_CODES.iter().map(|c| c.exit()).collect();
+        expected.insert(0);
+        assert_eq!(
+            documented, expected,
+            "README.md exit-code table drifted from src/error.rs Code::exit()"
+        );
+    }
+}
