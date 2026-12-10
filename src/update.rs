@@ -427,13 +427,9 @@ fn background_check() {
     write_state(&state);
 }
 
-fn launched() -> bool {
-    std::env::var("TINCAN_LAUNCHED").is_ok_and(|v| !v.is_empty())
-}
-
 /// For SessionStart: start a background check if one is due, and say so if a release is out.
 pub fn session_start_notice() -> Option<String> {
-    if launched() || home().is_none() {
+    if crate::commands::is_launched() || home().is_none() {
         return None;
     }
     let (mode, _) = mode();
