@@ -2748,6 +2748,56 @@ fn updates_setting_is_reported_and_validated() {
 }
 
 #[test]
+fn missing_drivers_and_non_string_config_fields_report_errors() {
+    let t = Team::new();
+    let missing = t.dir.join("does-not-exist.json");
+    let (_, o) = exec(
+        None,
+        &["extensions"],
+        Opts {
+            env: &[("TINCAN_DRIVERS", missing.to_str().unwrap())],
+            ..Opts::default()
+        },
+    );
+    assert_eq!(o["ok"], false, "missing TINCAN_DRIVERS was ignored: {o}");
+
+    let fake_home = TmpDir::new();
+    let cfg_dir = fake_home.0.join(".config/tincan");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(cfg_dir.join("config.json"), r#"{"updates": 123}"#).unwrap();
+    let (_, o) = exec(
+        None,
+        &["extensions"],
+        Opts {
+            env: &[
+                ("HOME", fake_home.0.to_str().unwrap()),
+                ("USERPROFILE", ""),
+                ("TINCAN_UPDATES", ""),
+            ],
+            ..Opts::default()
+        },
+    );
+    assert_eq!(o["ok"], false, "non-string updates field was ignored: {o}");
+
+    // Unreadable config.json (directory in place of file) must also be reported, not silently ignored.
+    let bad_home = TmpDir::new();
+    std::fs::create_dir_all(bad_home.0.join(".config/tincan/config.json")).unwrap();
+    let (_, o) = exec(
+        None,
+        &["extensions"],
+        Opts {
+            env: &[
+                ("HOME", bad_home.0.to_str().unwrap()),
+                ("USERPROFILE", ""),
+                ("TINCAN_UPDATES", ""),
+            ],
+            ..Opts::default()
+        },
+    );
+    assert_eq!(o["ok"], false, "unreadable config.json was ignored: {o}");
+}
+
+#[test]
 fn launched_sessions_cannot_self_update() {
     let (rc, o) = exec(
         None,

@@ -4,7 +4,7 @@
 //! `notify` (default) tells the user when a release is out, `auto` installs it, `off` never checks.
 
 use crate::error::{Code, Result, TincanError};
-use crate::harness::{config_file, home};
+use crate::harness::{config_file, home, optional_str, read_optional_config};
 use crate::store::now;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -36,18 +36,22 @@ impl Mode {
 pub fn mode() -> (Mode, Option<String>) {
     let (raw, source) = match std::env::var("TINCAN_UPDATES") {
         Ok(v) if !v.is_empty() => (Some(v), "TINCAN_UPDATES".to_string()),
-        _ => match config_file("config.json") {
-            Some(path) => match std::fs::read_to_string(&path) {
-                Ok(text) => match serde_json::from_str::<Value>(&text) {
-                    Ok(v) => (
-                        v.get("updates").and_then(Value::as_str).map(str::to_string),
-                        path.display().to_string(),
-                    ),
+        _ => match read_optional_config(None, "config.json") {
+            Ok(Some((path, text))) => match serde_json::from_str::<Value>(&text) {
+                Ok(v) if v.is_object() => match optional_str(&v, "updates") {
+                    Ok(raw) => (raw, path.display().to_string()),
                     Err(e) => return (Mode::Notify, Some(format!("{}: {e}", path.display()))),
                 },
-                Err(_) => (None, String::new()),
+                Ok(_) => {
+                    return (
+                        Mode::Notify,
+                        Some(format!("{}: expected a JSON object", path.display())),
+                    );
+                }
+                Err(e) => return (Mode::Notify, Some(format!("{}: {e}", path.display()))),
             },
-            None => (None, String::new()),
+            Ok(None) => (None, String::new()),
+            Err(e) => return (Mode::Notify, Some(e)),
         },
     };
     match raw.as_deref() {
