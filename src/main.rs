@@ -102,7 +102,7 @@ pub enum Cmd {
         /// Maximum messages returned in one call
         #[arg(long, default_value_t = 25, value_parser = inbox_limit)]
         limit: usize,
-        /// Continue a non-consuming peek after this message id
+        /// Continue a non-consuming peek from a previous `next_cursor`
         #[arg(long, requires = "peek", conflicts_with = "count")]
         after: Option<String>,
     },
@@ -189,5 +189,56 @@ fn inbox_limit(s: &str) -> std::result::Result<usize, String> {
     match s.parse::<usize>() {
         Ok(value @ 1..=100) => Ok(value),
         _ => Err(format!("{s:?} is not an integer from 1 through 100")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_help_matches_current_contracts() {
+        let cmd = Cli::command();
+        cmd.clone().debug_assert();
+
+        for sub in cmd.get_subcommands() {
+            if !sub.is_hide_set() {
+                assert!(
+                    sub.get_about().is_some(),
+                    "subcommand {:?} must have help text",
+                    sub.get_name()
+                );
+            }
+        }
+
+        let inbox = cmd
+            .find_subcommand("inbox")
+            .expect("inbox subcommand exists");
+        let after = inbox
+            .get_arguments()
+            .find(|a| a.get_id() == "after")
+            .expect("inbox --after exists");
+        let help = after
+            .get_help()
+            .map(ToString::to_string)
+            .unwrap_or_default()
+            .to_lowercase();
+        assert!(
+            help.contains("cursor") && !help.contains("message id"),
+            "inbox --after help must describe next_cursor, not message id: {help:?}"
+        );
+    }
+
+    #[test]
+    fn readme_does_not_claim_launched_sessions_start_in_team_dir() {
+        let readme = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md"),
+        )
+        .unwrap();
+        assert!(
+            !readme.contains("in the team dir"),
+            "README.md still claims launched sessions start in the team dir instead of the sender's workspace"
+        );
     }
 }
