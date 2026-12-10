@@ -16,8 +16,6 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Read};
 
-const WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
-
 /// Never fails the turn: any error means "print nothing".
 pub fn run(team: Option<&str>, as_role: Option<&str>, event: &str, linger: f64) -> Option<Value> {
     let input = read_stdin_json();
@@ -124,8 +122,9 @@ fn awaiting_reply(conn: &Connection, me: &Peer, since: f64) -> Result<bool> {
     )?)
 }
 
-fn stop(conn: &Connection, me: &Peer, linger: f64) -> Result<Option<Value>> {
+pub(crate) fn stop(conn: &Connection, me: &Peer, linger: f64) -> Result<Option<Value>> {
     let deadline = now() + linger;
+    let mut heartbeat = crate::wait::HeartbeatRefresher::new(&me.role, me.last_seen);
     loop {
         // Check for an open request before the mailbox: a reply landing in between is then
         // caught by this pass's mailbox check, never lost to a "nothing to wait for" exit.
@@ -142,7 +141,8 @@ fn stop(conn: &Connection, me: &Peer, linger: f64) -> Result<Option<Value>> {
         if now() >= deadline || !waiting {
             return Ok(None);
         }
-        std::thread::sleep(WAIT_POLL_INTERVAL);
+        heartbeat.maybe_refresh(conn, now());
+        std::thread::sleep(crate::wait::POLL_INTERVAL);
     }
 }
 
