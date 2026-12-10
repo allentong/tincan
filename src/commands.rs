@@ -853,13 +853,7 @@ fn launch_agent(
             cmd.env_remove(v);
         }
     }
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    #[cfg(windows)]
-    {
-        // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0000_0200 | 0x0800_0000);
-    }
+    wake::detach_process_group(&mut cmd, true);
     let child = cmd.spawn().map_err(fail)?;
     Ok((child.id(), log))
 }
@@ -881,11 +875,7 @@ fn wake_peers(conn: &Connection, peers: impl Iterator<Item = Peer>) -> Result<Va
             report.insert(p.role, "already_told".into());
             continue;
         }
-        let unread: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM deliveries WHERE recipient = ?1",
-            [&p.role],
-            |r| r.get(0),
-        )?;
+        let unread = unread_count(conn, &p.role, false)?;
         let busy_text = harness::find(&p.harness).and_then(|h| h.busy_text);
         if let (Some(busy), Some(screen)) = (busy_text, driver.screen())
             && screen.contains(&busy)
