@@ -33,6 +33,30 @@ pub fn now() -> f64 {
         .as_secs_f64()
 }
 
+pub fn parse_non_negative_secs(s: &str) -> Option<f64> {
+    s.parse::<f64>().ok().filter(|&v| v.is_finite() && v >= 0.0)
+}
+
+pub fn parse_positive_secs(s: &str) -> Option<f64> {
+    s.parse::<f64>().ok().filter(|&v| v.is_finite() && v > 0.0)
+}
+
+pub fn env_non_negative_secs(name: &str, default: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .as_deref()
+        .and_then(parse_non_negative_secs)
+        .unwrap_or(default)
+}
+
+pub fn env_positive_secs(name: &str, default: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .as_deref()
+        .and_then(parse_positive_secs)
+        .unwrap_or(default)
+}
+
 /// Team dir precedence: --team-dir, then TINCAN_TEAM_DIR, then the nearest ancestor holding `.tincan/`,
 /// then (created on first use) the git repo root, or a per-user default team outside any repo.
 /// `init` alone uses the cwd instead of the repo root.
@@ -308,4 +332,21 @@ pub fn create_private_file(path: &Path) -> std::io::Result<File> {
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_non_negative_secs, parse_positive_secs};
+
+    #[test]
+    fn duration_parsers_reject_non_finite_and_out_of_range_values() {
+        for bad in ["NaN", "inf", "-inf", "infinity", "-1", "-0.001", "", "abc"] {
+            assert_eq!(parse_non_negative_secs(bad), None, "non-negative: {bad:?}");
+            assert_eq!(parse_positive_secs(bad), None, "positive: {bad:?}");
+        }
+        assert_eq!(parse_non_negative_secs("0"), Some(0.0));
+        assert_eq!(parse_positive_secs("0"), None);
+        assert_eq!(parse_non_negative_secs("1.5"), Some(1.5));
+        assert_eq!(parse_positive_secs("1.5"), Some(1.5));
+    }
 }
