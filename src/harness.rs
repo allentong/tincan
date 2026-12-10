@@ -3,11 +3,12 @@
 //! (`$TINCAN_HARNESSES`, else `~/.config/tincan/harnesses.json`), so a new harness —
 //! opencode on OpenRouter, goose, aider — needs no code change.
 
+use crate::identity::SafeName;
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Profile {
-    pub name: String,
+    pub name: SafeName,
     /// Executable-name prefixes that identify the harness process when walking up the tree.
     pub process_names: Vec<String>,
     /// Env vars holding the harness's session id, first match wins.
@@ -34,7 +35,7 @@ fn strs(v: &[&str]) -> Vec<String> {
 pub fn builtins() -> Vec<Profile> {
     vec![
         Profile {
-            name: "claude".into(),
+            name: SafeName::parse("claude").expect("built-in harness name"),
             process_names: strs(&["claude"]),
             session_env: strs(&["CLAUDE_CODE_SESSION_ID"]),
             marker_env: strs(&["CLAUDECODE"]),
@@ -79,7 +80,7 @@ pub fn builtins() -> Vec<Profile> {
             pass_env: vec![],
         },
         Profile {
-            name: "codex".into(),
+            name: SafeName::parse("codex").expect("built-in harness name"),
             process_names: strs(&["codex"]),
             session_env: strs(&["CODEX_SESSION_ID", "CODEX_THREAD_ID"]),
             marker_env: strs(&["CODEX_THREAD_ID", "CODEX_SANDBOX"]),
@@ -101,7 +102,7 @@ pub fn builtins() -> Vec<Profile> {
             pass_env: vec![],
         },
         Profile {
-            name: "grok".into(),
+            name: SafeName::parse("grok").expect("built-in harness name"),
             process_names: strs(&["grok"]),
             session_env: strs(&["GROK_SESSION_ID"]),
             marker_env: strs(&["GROK_SESSION_ID"]),
@@ -133,7 +134,7 @@ pub fn load_with_errors() -> (Vec<Profile>, Vec<String>) {
 pub fn home() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE"))
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
         .map(std::path::PathBuf::from)
 }
 
@@ -142,25 +143,46 @@ pub fn config_file(name: &str) -> Option<std::path::PathBuf> {
     home().map(|h| h.join(".config").join("tincan").join(name))
 }
 
+/// Read an optional JSON config file from `env_var` (if set and non-empty) or `~/.config/tincan/<default_name>`.
+/// A missing default file is `Ok(None)`; any I/O error on an explicitly configured path or non-NotFound
+/// error on the default path is returned as an error string.
+pub fn read_optional_config(
+    env_var: Option<&str>,
+    default_name: &str,
+) -> Result<Option<(std::path::PathBuf, String)>, String> {
+    let configured = env_var.and_then(|name| std::env::var_os(name).filter(|v| !v.is_empty()));
+    let path = configured
+        .clone()
+        .map(std::path::PathBuf::from)
+        .or_else(|| config_file(default_name));
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(Some((path, text))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && configured.is_none() => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Parse an optional JSON string field: missing or `null` -> `Ok(None)`, non-string -> `Err`.
+pub fn optional_str(v: &Value, key: &str) -> Result<Option<String>, String> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("{key:?} must be a string")),
+    }
+}
+
 pub fn find(name: &str) -> Option<Profile> {
     load().into_iter().find(|p| p.name == name)
 }
 
 fn user_profiles() -> (Vec<Profile>, Vec<String>) {
-    let configured = std::env::var_os("TINCAN_HARNESSES");
-    let path = configured
-        .clone()
-        .map(std::path::PathBuf::from)
-        .or_else(|| config_file("harnesses.json"));
-    let Some(path) = path else {
-        return (vec![], vec![]);
-    };
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && configured.is_none() => {
-            return (vec![], vec![]);
-        }
-        Err(e) => return (vec![], vec![format!("{}: {e}", path.display())]),
+    let (path, text) = match read_optional_config(Some("TINCAN_HARNESSES"), "harnesses.json") {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return (vec![], vec![]),
+        Err(e) => return (vec![], vec![e]),
     };
     match serde_json::from_str::<Value>(&text) {
         Ok(Value::Array(items)) => {
@@ -204,24 +226,14 @@ fn parse(v: &Value) -> Result<Profile, String> {
             })
             .collect()
     };
-    let name = v
+    let raw_name = v
         .get("name")
         .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| "harness needs a non-empty \"name\"".to_string())?
-        .to_string();
-    if name.len() > 64
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        return Err(format!(
-            "invalid harness name {name:?}: use 1-64 letters, digits, '-', '_' or '.'"
-        ));
-    }
+        .ok_or_else(|| "harness needs a non-empty \"name\"".to_string())?;
+    let name = SafeName::parse(raw_name).map_err(|e| format!("invalid harness name {e}"))?;
     let mut process_names = list("process_names")?;
     if process_names.is_empty() {
-        process_names.push(name.clone());
+        process_names.push(name.as_str().to_string());
     }
     let launch = match v.get("launch") {
         None | Some(Value::Null) => None,
@@ -231,14 +243,8 @@ fn parse(v: &Value) -> Result<Profile, String> {
         process_names,
         session_env: list("session_env")?,
         marker_env: list("marker_env")?,
-        busy_text: v
-            .get("busy_text")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        hooks_file: v
-            .get("hooks_file")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        busy_text: optional_str(v, "busy_text")?,
+        hooks_file: optional_str(v, "hooks_file")?,
         launch,
         pass_env: list("pass_env")?,
         name,
@@ -267,6 +273,15 @@ mod tests {
     #[test]
     fn parse_requires_name() {
         assert!(parse(&json!({"process_names": ["x"]})).is_err());
+        assert!(parse(&json!({"name": ""})).is_err());
+        assert!(parse(&json!({"name": "a".repeat(65)})).is_err());
         assert!(parse(&json!({"name": "../../escape"})).is_err());
+    }
+
+    #[test]
+    fn parse_rejects_non_string_optional_fields() {
+        assert!(parse(&json!({"name": "opencode", "busy_text": 123})).is_err());
+        assert!(parse(&json!({"name": "opencode", "hooks_file": true})).is_err());
+        assert!(parse(&json!({"name": "opencode", "busy_text": null, "hooks_file": null})).is_ok());
     }
 }

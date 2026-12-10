@@ -8,6 +8,7 @@
 
 mod cmd;
 
+use crate::identity::SafeName;
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -30,7 +31,7 @@ const RESERVED: [&str; 3] = ["none", "auto", "cmd"];
 
 #[derive(Debug, Clone)]
 pub struct Driver {
-    pub name: String,
+    pub name: SafeName,
     /// Env var holding this session's target inside the terminal (`--wake auto` reads it).
     pub detect_env: Option<String>,
     /// argv that prints recent screen text. Placeholders: {target}.
@@ -62,13 +63,8 @@ pub fn load() -> (Vec<Driver>, Vec<String>) {
         .iter()
         .map(|v| parse(v, true).expect("built-in driver valid"))
         .collect();
-    let path = std::env::var_os("TINCAN_DRIVERS")
-        .map(std::path::PathBuf::from)
-        .or_else(|| crate::harness::config_file("drivers.json"));
-    if let Some(path) = path
-        && let Ok(text) = std::fs::read_to_string(&path)
-    {
-        match serde_json::from_str::<Value>(&text) {
+    match crate::harness::read_optional_config(Some("TINCAN_DRIVERS"), "drivers.json") {
+        Ok(Some((path, text))) => match serde_json::from_str::<Value>(&text) {
             Ok(Value::Array(items)) => {
                 for item in &items {
                     match parse(item, false) {
@@ -82,7 +78,9 @@ pub fn load() -> (Vec<Driver>, Vec<String>) {
             }
             Ok(_) => errors.push(format!("{}: expected a JSON array", path.display())),
             Err(e) => errors.push(format!("{}: {e}", path.display())),
-        }
+        },
+        Ok(None) => {}
+        Err(e) => errors.push(e),
     }
     user.extend(out);
     (user, errors)
@@ -97,19 +95,15 @@ fn parse(v: &Value, builtin: bool) -> Result<Driver, String> {
             .collect::<Option<_>>()?;
         (!a.is_empty()).then_some(a)
     };
-    let name = v
+    let raw_name = v
         .get("name")
         .and_then(Value::as_str)
-        .ok_or("driver needs a \"name\"")?
-        .to_string();
-    if RESERVED.contains(&name.as_str())
-        || name.len() > 64
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        return Err(format!("driver name {name:?} is reserved or invalid"));
+        .ok_or("driver needs a \"name\"")?;
+    if RESERVED.contains(&raw_name) {
+        return Err(format!("driver name {raw_name:?} is reserved or invalid"));
     }
+    let name = SafeName::parse(raw_name)
+        .map_err(|_| format!("driver name {raw_name:?} is reserved or invalid"))?;
     let nudge: Vec<Vec<String>> = v
         .get("nudge")
         .and_then(Value::as_array)
@@ -126,10 +120,8 @@ fn parse(v: &Value, builtin: bool) -> Result<Driver, String> {
         }
     };
     Ok(Driver {
-        detect_env: v
-            .get("detect_env")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        detect_env: crate::harness::optional_str(v, "detect_env")
+            .map_err(|e| format!("driver {name:?}: {e}"))?,
         screen,
         nudge,
         builtin,
@@ -139,7 +131,7 @@ fn parse(v: &Value, builtin: bool) -> Result<Driver, String> {
 
 impl Driver {
     pub fn describe(&self) -> Value {
-        json!({"name": self.name, "builtin": self.builtin, "detect_env": self.detect_env,
+        json!({"name": self.name.as_str(), "builtin": self.builtin, "detect_env": self.detect_env,
                "busy_check": self.screen.is_some()})
     }
 }
@@ -151,12 +143,46 @@ struct Template {
 }
 
 pub(crate) fn fill(argv: &[String], vars: &[(&str, &str)]) -> Vec<String> {
-    argv.iter()
-        .map(|a| {
-            vars.iter()
-                .fold(a.clone(), |acc, (k, v)| acc.replace(&format!("{{{k}}}"), v))
-        })
-        .collect()
+    argv.iter().map(|a| fill_one(a, vars)).collect()
+}
+
+fn fill_one(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('}') {
+            let key = &after_open[..close];
+            if let Some((_, val)) = vars.iter().find(|(k, _)| *k == key) {
+                out.push_str(val);
+                rest = &after_open[close + 1..];
+                continue;
+            }
+        }
+        out.push('{');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn detach_process_group(cmd: &mut Command, hide_window: bool) {
+    #[cfg(unix)]
+    {
+        let _ = hide_window;
+        std::os::unix::process::CommandExt::process_group(cmd, 0);
+    }
+    #[cfg(windows)]
+    {
+        // CREATE_NEW_PROCESS_GROUP (0x200), optionally with CREATE_NO_WINDOW (0x0800_0000).
+        let flags = if hide_window {
+            0x0000_0200 | 0x0800_0000
+        } else {
+            0x0000_0200
+        };
+        std::os::windows::process::CommandExt::creation_flags(cmd, flags);
+    }
 }
 
 fn exec(argv: &[String]) -> io::Result<String> {
@@ -193,7 +219,7 @@ impl Waker for Template {
 fn kinds(drivers: &[Driver]) -> Vec<String> {
     drivers
         .iter()
-        .map(|d| d.name.clone())
+        .map(|d| d.name.as_str().to_string())
         .chain(["cmd".to_string()])
         .collect()
 }
@@ -240,10 +266,7 @@ fn run(cmd: &mut Command) -> io::Result<String> {
 }
 
 fn run_with_timeout(cmd: &mut Command, timeout: std::time::Duration) -> io::Result<String> {
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(cmd, 0);
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(cmd, 0x0000_0200);
+    detach_process_group(cmd, false);
     let stderr_log = StderrLog::open().ok();
     match stderr_log.as_ref() {
         Some(log) => match log.for_child() {
@@ -307,11 +330,14 @@ struct StderrLog {
 
 impl StderrLog {
     fn open() -> io::Result<Self> {
-        let path = std::env::temp_dir().join(format!(
-            "tincan-wake-{}-{}",
-            std::process::id(),
-            crate::store::now()
-        ));
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path =
+            std::env::temp_dir().join(format!("tincan-wake-{}-{nanos}-{seq}", std::process::id(),));
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -398,13 +424,53 @@ mod tests {
     }
 
     #[test]
+    fn fill_is_single_pass_and_does_not_reexpand_values() {
+        let argv = vec!["--dir".into(), "{workspace}".into(), "{prompt}".into()];
+        let out = fill(
+            &argv,
+            &[("workspace", "/tmp/{prompt}/repo"), ("prompt", "SECRET")],
+        );
+        assert_eq!(out, vec!["--dir", "/tmp/{prompt}/repo", "SECRET"]);
+
+        let unknown = fill(
+            &["{{target}}".into(), "{unknown}".into()],
+            &[("target", "p1")],
+        );
+        assert_eq!(unknown, vec!["{p1}", "{unknown}"]);
+    }
+
+    #[test]
+    fn stderr_log_rapid_opens_do_not_collide() {
+        let logs: Vec<StderrLog> = (0..64)
+            .map(|_| StderrLog::open().expect("unique StderrLog"))
+            .collect();
+        for (i, log) in logs.into_iter().enumerate() {
+            let mut child = log.for_child().unwrap();
+            std::io::Write::write_all(&mut child, format!("err-{i}\n").as_bytes()).unwrap();
+            let head = log.read_head().unwrap();
+            assert_eq!(
+                stderr_first_line(&head).as_deref(),
+                Some(format!("err-{i}").as_str())
+            );
+        }
+    }
+
+    #[test]
     fn reserved_and_malformed_drivers_rejected() {
+        assert!(parse(&json!({"name": "", "nudge": [["x"]]}), false).is_err());
         assert!(parse(&json!({"name": "cmd", "nudge": [["x"]]}), false).is_err());
         assert!(parse(&json!({"name": "../bad", "nudge": [["x"]]}), false).is_err());
         assert!(parse(&json!({"name": "z", "nudge": []}), false).is_err());
         assert!(
             parse(
                 &json!({"name": "z", "nudge": [["x"]], "screen": "oops"}),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                &json!({"name": "z", "nudge": [["x"]], "detect_env": 123}),
                 false
             )
             .is_err()

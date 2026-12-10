@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Store-and-forward only: a `deliveries` row exists while a message is unread by that recipient,
 /// and a message body is wiped once no deliveries remain (see `commands::sweep`).
-const SCHEMA: &str = "
+pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS peers(
   role TEXT PRIMARY KEY, harness TEXT NOT NULL, session_key TEXT, pid INTEGER,
   registered_at REAL NOT NULL, last_seen REAL NOT NULL, status TEXT NOT NULL DEFAULT 'active',
@@ -31,6 +31,30 @@ pub fn now() -> f64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs_f64()
+}
+
+pub fn parse_non_negative_secs(s: &str) -> Option<f64> {
+    s.parse::<f64>().ok().filter(|&v| v.is_finite() && v >= 0.0)
+}
+
+pub fn parse_positive_secs(s: &str) -> Option<f64> {
+    s.parse::<f64>().ok().filter(|&v| v.is_finite() && v > 0.0)
+}
+
+pub fn env_non_negative_secs(name: &str, default: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .as_deref()
+        .and_then(parse_non_negative_secs)
+        .unwrap_or(default)
+}
+
+pub fn env_positive_secs(name: &str, default: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .as_deref()
+        .and_then(parse_positive_secs)
+        .unwrap_or(default)
 }
 
 /// Team dir precedence: --team-dir, then TINCAN_TEAM_DIR, then the nearest ancestor holding `.tincan/`,
@@ -148,10 +172,7 @@ fn default_team() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("LOCALAPPDATA").filter(|d| !d.is_empty()) {
         return Some(Path::new(&d).join("tincan").join("default"));
     }
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|h| Path::new(&h).join(".local/share/tincan/default"))
+    crate::harness::home().map(|h| h.join(".local/share/tincan/default"))
 }
 
 static NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -308,7 +329,7 @@ pub fn create_private_file(path: &Path) -> std::io::Result<File> {
 
 #[cfg(test)]
 mod tests {
-    use super::harden_file;
+    use super::{harden_file, parse_non_negative_secs, parse_positive_secs};
 
     #[test]
     fn harden_file_handles_missing_regular_and_non_regular_paths() {
@@ -352,5 +373,17 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duration_parsers_reject_non_finite_and_out_of_range_values() {
+        for bad in ["NaN", "inf", "-inf", "infinity", "-1", "-0.001", "", "abc"] {
+            assert_eq!(parse_non_negative_secs(bad), None, "non-negative: {bad:?}");
+            assert_eq!(parse_positive_secs(bad), None, "positive: {bad:?}");
+        }
+        assert_eq!(parse_non_negative_secs("0"), Some(0.0));
+        assert_eq!(parse_positive_secs("0"), None);
+        assert_eq!(parse_non_negative_secs("1.5"), Some(1.5));
+        assert_eq!(parse_positive_secs("1.5"), Some(1.5));
     }
 }

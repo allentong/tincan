@@ -1,6 +1,6 @@
 use crate::error::{Code, Result, TincanError};
 use crate::harness::{self, Profile};
-use crate::store::now;
+use crate::store::{env_positive_secs, now};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::cell::OnceCell;
 
@@ -9,20 +9,12 @@ pub const HEARTBEAT_TTL_SECS: f64 = 15.0 * 60.0;
 /// Waiting peers refresh `last_seen` at most this often during `wait` / `wait --replies-to` and hooks.
 pub const HEARTBEAT_REFRESH_SECS: f64 = 60.0;
 
-fn env_secs(name: &str, default: f64) -> f64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .filter(|&v| v > 0.0)
-        .unwrap_or(default)
-}
-
 pub(crate) fn heartbeat_ttl_secs() -> f64 {
-    env_secs("TINCAN_HEARTBEAT_TTL_SECS", HEARTBEAT_TTL_SECS)
+    env_positive_secs("TINCAN_HEARTBEAT_TTL_SECS", HEARTBEAT_TTL_SECS)
 }
 
 pub(crate) fn heartbeat_refresh_secs() -> f64 {
-    env_secs("TINCAN_HEARTBEAT_REFRESH_SECS", HEARTBEAT_REFRESH_SECS)
+    env_positive_secs("TINCAN_HEARTBEAT_REFRESH_SECS", HEARTBEAT_REFRESH_SECS)
 }
 
 /// What this invocation can learn about the harness that launched it.
@@ -353,6 +345,36 @@ impl Peer {
 
 pub const PEER_COLS: &str = "role, harness, session_key, pid, last_seen, status, wake, workspace";
 
+pub struct PeerUpsert<'a> {
+    pub role: &'a str,
+    pub harness: &'a str,
+    pub session_key: Option<&'a str>,
+    pub pid: Option<i64>,
+    pub now: f64,
+    pub wake: Option<&'a str>,
+    pub workspace: &'a str,
+}
+
+pub fn upsert_peer(conn: &Connection, peer: &PeerUpsert<'_>) -> Result<()> {
+    conn.execute(
+        "INSERT INTO peers(role, harness, session_key, pid, registered_at, last_seen, status, wake, workspace)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'active', ?6, ?7)
+         ON CONFLICT(role) DO UPDATE SET harness = excluded.harness, session_key = excluded.session_key,
+           pid = excluded.pid, registered_at = excluded.registered_at, last_seen = excluded.last_seen,
+           status = 'active', wake = excluded.wake, workspace = excluded.workspace",
+        params![
+            peer.role,
+            peer.harness,
+            peer.session_key,
+            peer.pid,
+            peer.now,
+            peer.wake,
+            peer.workspace,
+        ],
+    )?;
+    Ok(())
+}
+
 pub fn peer_from_row(r: &rusqlite::Row) -> rusqlite::Result<Peer> {
     Ok(Peer {
         role: r.get(0)?,
@@ -449,13 +471,49 @@ pub fn touch_if_stale(conn: &Connection, peer: &Peer) -> Result<()> {
     Ok(())
 }
 
-/// Role names: 1-64 of `[A-Za-z0-9._-]`, so they're safe in messages, shells and `*` broadcasts.
-pub fn valid_role(role: &str) -> bool {
-    !role.is_empty()
-        && role.len() <= 64
-        && role
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+/// Safe identifier for roles, harnesses, and wake drivers: 1-64 of `[A-Za-z0-9._-]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafeName(String);
+
+impl SafeName {
+    pub fn parse(raw: impl Into<String>) -> std::result::Result<Self, String> {
+        let s = raw.into();
+        if !s.is_empty()
+            && s.len() <= 64
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            Ok(Self(s))
+        } else {
+            Err(format!("{s:?}: use 1-64 letters, digits, '-', '_' or '.'"))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Display for SafeName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl PartialEq<str> for SafeName {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for SafeName {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
 }
 
 /// `whoami`, registering the caller first if it's an agent session that hasn't joined yet:
@@ -475,7 +533,10 @@ fn auto_register(
     let explicit = as_role
         .map(str::to_string)
         .or_else(|| std::env::var("TINCAN_ROLE").ok());
-    if explicit.as_deref().is_some_and(|r| !valid_role(r)) {
+    if explicit
+        .as_deref()
+        .is_some_and(|r| SafeName::parse(r).is_err())
+    {
         return Ok(None);
     }
     let c = caller.get();
@@ -536,21 +597,17 @@ fn auto_register(
         }
         None => None,
     };
-    tx.execute(
-        "INSERT INTO peers(role, harness, session_key, pid, registered_at, last_seen, status, wake, workspace)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'active', ?6, ?7)
-         ON CONFLICT(role) DO UPDATE SET harness = excluded.harness, session_key = excluded.session_key,
-           pid = excluded.pid, registered_at = excluded.registered_at, last_seen = excluded.last_seen,
-           status = 'active', wake = excluded.wake, workspace = excluded.workspace",
-        params![
-            role,
+    upsert_peer(
+        &tx,
+        &PeerUpsert {
+            role: &role,
             harness,
-            c.session_key,
-            c.owner_pid,
-            t,
-            wake,
-            workspace.to_string_lossy()
-        ],
+            session_key: c.session_key.as_deref(),
+            pid: c.owner_pid,
+            now: t,
+            wake: wake.as_deref(),
+            workspace: &workspace.to_string_lossy(),
+        },
     )?;
     let peer = get_peer(&tx, &role)?;
     tx.commit()?;
@@ -560,8 +617,21 @@ fn auto_register(
 
 #[cfg(test)]
 mod tests {
-    use super::{match_harness_ancestry, matches_harness};
+    use super::{SafeName, match_harness_ancestry, matches_harness};
     use crate::harness;
+
+    #[test]
+    fn safe_name_bounds_and_charset() {
+        assert!(SafeName::parse("claude").is_ok());
+        assert!(SafeName::parse("worker_1.beta-2").is_ok());
+        assert!(SafeName::parse("a".repeat(64)).is_ok());
+
+        assert!(SafeName::parse("").is_err());
+        assert!(SafeName::parse("a".repeat(65)).is_err());
+        assert!(SafeName::parse("bad name").is_err());
+        assert!(SafeName::parse("../../escape").is_err());
+        assert!(SafeName::parse("*").is_err());
+    }
 
     #[test]
     fn harness_matched_by_name_or_versioned_dir() {
@@ -616,5 +686,112 @@ mod tests {
         assert_eq!(pid, Some(10));
         assert_eq!(profile.unwrap().name, "claude");
         assert!(!nested);
+    }
+
+    #[test]
+    fn peers_schema_matches_peer_cols_and_upsert() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::SCHEMA).unwrap();
+
+        let mut stmt = conn.prepare("PRAGMA table_info(peers)").unwrap();
+        let mut table_cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        table_cols.sort();
+
+        let mut expected_cols: Vec<String> = super::PEER_COLS
+            .split(',')
+            .map(|c| c.trim().to_string())
+            .chain(["registered_at".to_string()])
+            .collect();
+        expected_cols.sort();
+        assert_eq!(
+            table_cols, expected_cols,
+            "peers table schema drifted from PEER_COLS + registered_at"
+        );
+
+        super::upsert_peer(
+            &conn,
+            &super::PeerUpsert {
+                role: "worker",
+                harness: "claude",
+                session_key: Some("sess-1"),
+                pid: Some(1234),
+                now: 100.0,
+                wake: Some("tmux:%1"),
+                workspace: "/repo/a",
+            },
+        )
+        .unwrap();
+        let first = super::get_peer(&conn, "worker").unwrap().unwrap();
+        assert_eq!(first.harness, "claude");
+        assert_eq!(first.session_key.as_deref(), Some("sess-1"));
+        assert_eq!(first.pid, Some(1234));
+        assert_eq!(first.last_seen, 100.0);
+        assert_eq!(first.status, "active");
+        assert_eq!(first.wake.as_deref(), Some("tmux:%1"));
+        assert_eq!(first.workspace, "/repo/a");
+
+        conn.execute("UPDATE peers SET status = 'gone' WHERE role = 'worker'", [])
+            .unwrap();
+
+        super::upsert_peer(
+            &conn,
+            &super::PeerUpsert {
+                role: "worker",
+                harness: "codex",
+                session_key: None,
+                pid: None,
+                now: 250.0,
+                wake: None,
+                workspace: "/repo/b",
+            },
+        )
+        .unwrap();
+        let updated = super::get_peer(&conn, "worker").unwrap().unwrap();
+        assert_eq!(updated.harness, "codex");
+        assert_eq!(updated.session_key, None);
+        assert_eq!(updated.pid, None);
+        assert_eq!(updated.last_seen, 250.0);
+        assert_eq!(updated.status, "active");
+        assert_eq!(updated.wake, None);
+        assert_eq!(updated.workspace, "/repo/b");
+        let reg_at: f64 = conn
+            .query_row(
+                "SELECT registered_at FROM peers WHERE role = 'worker'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reg_at, 250.0);
+    }
+
+    #[test]
+    fn peers_table_has_single_upsert_site() {
+        let needle = concat!("INSERT INTO ", "peers");
+        let mut sites = vec![];
+        fn walk(dir: &std::path::Path, needle: &str, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, needle, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let count = text.matches(needle).count();
+                    for _ in 0..count {
+                        out.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        walk(&src_dir, needle, &mut sites);
+        assert_eq!(
+            sites.len(),
+            1,
+            "all peers writes must go through identity::upsert_peer; found {sites:?}"
+        );
     }
 }
