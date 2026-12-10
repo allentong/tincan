@@ -45,6 +45,7 @@ fn timeout() -> f64 {
     std::env::var("TINCAN_LIVE_TIMEOUT")
         .ok()
         .and_then(|s| s.parse().ok())
+        .filter(|&v: &f64| v.is_finite() && v > 0.0)
         .unwrap_or(240.0)
 }
 

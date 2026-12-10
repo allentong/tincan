@@ -2,7 +2,10 @@ use crate::error::{Code, Result, TincanError};
 use crate::identity::{
     self, LazyCaller, PEER_COLS, Peer, PeerState, me, peer_from_row, touch, whoami,
 };
-use crate::store::{connect, create_private_file, now, resolve_team, resolve_workspace};
+use crate::store::{
+    connect, create_private_file, env_non_negative_secs as env_secs, now, resolve_team,
+    resolve_workspace,
+};
 use crate::{Cli, Cmd, harness, hooks, update, wake};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde_json::{Value, json};
@@ -15,13 +18,6 @@ pub const MAX_PENDING_PER_RECIPIENT: i64 = 512;
 pub const MAX_PENDING_PER_SENDER: i64 = 1024;
 const WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 const EXIT_SETTLEMENT: std::time::Duration = std::time::Duration::from_millis(500);
-
-fn env_secs(name: &str, default: f64) -> f64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(default)
-}
 
 /// How long `inbox` holds a message before handing it out again.
 fn lease_secs() -> f64 {
@@ -269,7 +265,7 @@ fn extensions() -> Value {
     errors.extend(update_error);
     let harnesses: Vec<Value> = profiles
         .iter()
-        .map(|p| json!({"name": p.name, "process_names": p.process_names, "hooks_file": p.hooks_file}))
+        .map(|p| json!({"name": p.name.as_str(), "process_names": p.process_names, "hooks_file": p.hooks_file}))
         .collect();
     let mut wake: Vec<Value> = drivers.iter().map(wake::Driver::describe).collect();
     wake.push(json!({"name": "cmd", "builtin": true, "detect_env": null, "busy_check": false}));
@@ -285,12 +281,9 @@ fn register(
     wake: Option<String>,
     workspace: PathBuf,
 ) -> Result<Option<Value>> {
-    if !identity::valid_role(&role) {
-        return Err(TincanError::new(
-            Code::Usage,
-            format!("invalid role {role:?}: use 1-64 letters, digits, '-', '_' or '.'"),
-        ));
-    }
+    let role = identity::SafeName::parse(role)
+        .map_err(|e| TincanError::new(Code::Usage, format!("invalid role {e}")))?
+        .into_string();
     if pid.is_some_and(|p| p < 0) {
         return Err(TincanError::new(Code::Usage, "--pid must be positive"));
     }
@@ -303,7 +296,7 @@ fn register(
         None => caller.owner_pid,
     };
     let harness = harness
-        .or(caller.harness.as_ref().map(|h| h.name.clone()))
+        .or(caller.harness.as_ref().map(|h| h.name.as_str().to_string()))
         .unwrap_or_else(|| "unknown".into());
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     sweep(&tx)?;
@@ -325,21 +318,17 @@ fn register(
         }
     }
     let t = now();
-    tx.execute(
-        "INSERT INTO peers(role, harness, session_key, pid, registered_at, last_seen, status, wake, workspace)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'active', ?6, ?7)
-         ON CONFLICT(role) DO UPDATE SET harness = excluded.harness, session_key = excluded.session_key,
-           pid = excluded.pid, registered_at = excluded.registered_at, last_seen = excluded.last_seen,
-           status = 'active', wake = excluded.wake, workspace = excluded.workspace",
-        params![
-            role,
-            harness,
-            caller.session_key,
+    identity::upsert_peer(
+        &tx,
+        &identity::PeerUpsert {
+            role: &role,
+            harness: &harness,
+            session_key: caller.session_key.as_deref(),
             pid,
-            t,
-            wake,
-            workspace.to_string_lossy()
-        ],
+            now: t,
+            wake: wake.as_deref(),
+            workspace: &workspace.to_string_lossy(),
+        },
     )?;
     // One role per session: taking a new name (say, after auto-registration) releases the old one.
     tx.execute(
@@ -744,14 +733,17 @@ fn send(
                 "DELETE FROM deliveries WHERE recipient = ?1 AND message_id != ?2",
                 params![role, id],
             )?;
-            tx.execute(
-                "INSERT INTO peers(role, harness, session_key, pid, registered_at, last_seen, status, wake, workspace)
-                 VALUES (?1, ?2, NULL, ?3, ?4, ?4, 'active', NULL, ?5)
-                 ON CONFLICT(role) DO UPDATE SET harness = excluded.harness, session_key = NULL,
-                   pid = excluded.pid, registered_at = excluded.registered_at,
-                   last_seen = excluded.last_seen, status = 'active', wake = NULL,
-                   workspace = excluded.workspace",
-                params![role, o.to, pid, t, o.workspace.to_string_lossy()],
+            identity::upsert_peer(
+                &tx,
+                &identity::PeerUpsert {
+                    role,
+                    harness: &o.to,
+                    session_key: None,
+                    pid: Some(pid.into()),
+                    now: t,
+                    wake: None,
+                    workspace: &o.workspace.to_string_lossy(),
+                },
             )?;
             Some(
                 json!({"role": role, "pid": pid, "log": log, "workspace": o.workspace,
@@ -799,7 +791,7 @@ fn launch_profile(to: &str, no_launch: bool) -> Option<harness::Profile> {
     harness::find(to).filter(|p| p.launch.is_some())
 }
 
-/// Start a headless session in the team dir, detached, logging to .tincan/launch-<role>.log.
+/// Start a headless session in the caller's workspace, detached, logging to .tincan/launch-<role>.log.
 fn launch_agent(
     profile: &harness::Profile,
     team: &Path,
@@ -889,13 +881,7 @@ fn launch_agent(
             cmd.env_remove(v);
         }
     }
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    #[cfg(windows)]
-    {
-        // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0000_0200 | 0x0800_0000);
-    }
+    wake::detach_process_group(&mut cmd, true);
     let child = cmd.spawn().map_err(fail)?;
     Ok((child.id(), log))
 }
@@ -917,11 +903,7 @@ fn wake_peers(conn: &Connection, peers: impl Iterator<Item = Peer>) -> Result<Va
             report.insert(p.role, "already_told".into());
             continue;
         }
-        let unread: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM deliveries WHERE recipient = ?1",
-            [&p.role],
-            |r| r.get(0),
-        )?;
+        let unread = unread_count(conn, &p.role, false)?;
         let busy_text = harness::find(&p.harness).and_then(|h| h.busy_text);
         if let (Some(busy), Some(screen)) = (busy_text, driver.screen())
             && screen.contains(&busy)
@@ -1332,13 +1314,13 @@ fn install_skills() -> Result<Option<Value>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{launched_denial, wait, wait_replies};
+    use super::{SKILLS, launched_denial, wait, wait_replies};
     use crate::identity::{LazyCaller, PeerState, get_peer};
     use crate::store::{connect, now};
     use crate::{Cli, harness};
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
     use rusqlite::params;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, OnceLock};
     use std::thread;
@@ -1416,14 +1398,20 @@ mod tests {
             || {
                 let (team, db) = temp_store();
                 let stale = now() - 10.0;
-                connect(&db)
-                    .unwrap()
-                    .execute(
-                        "INSERT INTO peers(role, harness, session_key, pid, registered_at, last_seen, status, wake, workspace)
-                         VALUES (?1, ?2, NULL, NULL, ?3, ?3, 'active', NULL, ?4)",
-                        params!["bot", "claude", stale, "/tmp"],
-                    )
-                    .unwrap();
+                let conn = connect(&db).unwrap();
+                crate::identity::upsert_peer(
+                    &conn,
+                    &crate::identity::PeerUpsert {
+                        role: "bot",
+                        harness: "claude",
+                        session_key: None,
+                        pid: None,
+                        now: stale,
+                        wake: None,
+                        workspace: "/tmp",
+                    },
+                )
+                .unwrap();
                 let db_wait = db.clone();
                 let team_wait = team.clone();
                 let handle = thread::spawn(move || {
@@ -1459,17 +1447,36 @@ mod tests {
                 let t = now();
                 let pid = i64::from(std::process::id());
                 let conn = connect(&db).unwrap();
-                conn.execute(
-                    "INSERT INTO peers(role, harness, session_key, pid, registered_at, last_seen, status, wake, workspace)
-                     VALUES ('lead', 'claude', NULL, NULL, ?1, ?1, 'active', NULL, '/tmp'),
-                            ('r1', 'codex', NULL, ?2, ?1, ?1, 'active', NULL, '/tmp')",
-                    params![stale, pid],
+                crate::identity::upsert_peer(
+                    &conn,
+                    &crate::identity::PeerUpsert {
+                        role: "lead",
+                        harness: "claude",
+                        session_key: None,
+                        pid: None,
+                        now: stale,
+                        wake: None,
+                        workspace: "/tmp",
+                    },
+                )
+                .unwrap();
+                crate::identity::upsert_peer(
+                    &conn,
+                    &crate::identity::PeerUpsert {
+                        role: "r1",
+                        harness: "codex",
+                        session_key: None,
+                        pid: Some(pid),
+                        now: stale,
+                        wake: None,
+                        workspace: "/tmp",
+                    },
                 )
                 .unwrap();
                 conn.execute(
                     "INSERT INTO messages(id, sender, client_id, kind, body, reply_to, hop, no_reply, created_at, recipients)
                      VALUES ('m1', 'lead', NULL, 'dm', 'q', NULL, 0, 0, ?1, '[\"r1\"]')",
-                    [t],
+                    params![t],
                 )
                 .unwrap();
                 let db_wait = db.clone();
@@ -1572,6 +1579,123 @@ mod tests {
         assert_eq!(
             launched_denial(&parse_cmd(&["send", "codex", "hi", "--new"])),
             Some("send --new")
+        );
+    }
+
+    #[test]
+    fn bundled_skills_match_skills_directory() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
+        let mut on_disk = BTreeSet::new();
+        for entry in std::fs::read_dir(&root).expect("read skills/") {
+            let entry = entry.expect("skills/ entry");
+            if entry.path().join("SKILL.md").is_file() {
+                on_disk.insert(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        let bundled: BTreeSet<String> =
+            SKILLS.iter().map(|(name, _)| (*name).to_string()).collect();
+        assert_eq!(
+            bundled, on_disk,
+            "commands::SKILLS drifted from skills/*/SKILL.md on disk"
+        );
+    }
+
+    fn extract_tincan_invocations(markdown: &str) -> Vec<String> {
+        let mut out = vec![];
+        let mut in_fence = false;
+        for line in markdown.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("```") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence {
+                if let Some(cmd) = trimmed.strip_prefix("tincan ") {
+                    out.push(cmd.to_string());
+                }
+                continue;
+            }
+            let mut rest = line;
+            while let Some((_, after_open)) = rest.split_once('`') {
+                let Some((span, after_close)) = after_open.split_once('`') else {
+                    break;
+                };
+                for part in span.split("&&") {
+                    if let Some(cmd) = part.trim().strip_prefix("tincan ") {
+                        out.push(cmd.to_string());
+                    }
+                }
+                rest = after_close;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn skill_docs_reference_only_real_cli_subcommands_and_flags() {
+        let cli = Cli::command();
+        let global_flags: BTreeSet<String> = cli
+            .get_arguments()
+            .filter_map(|a| a.get_long().map(|l| format!("--{l}")))
+            .collect();
+        let subcommands: BTreeMap<String, BTreeSet<String>> = cli
+            .get_subcommands()
+            .map(|sub| {
+                let flags = sub
+                    .get_arguments()
+                    .filter_map(|a| a.get_long().map(|l| format!("--{l}")))
+                    .collect();
+                (sub.get_name().to_string(), flags)
+            })
+            .collect();
+
+        let mut checked = 0usize;
+        for (skill_name, markdown) in SKILLS {
+            for invocation in extract_tincan_invocations(markdown) {
+                let before_comment = invocation.split('#').next().unwrap_or("").trim();
+                let mut tokens = before_comment.split_whitespace().peekable();
+                // Skip global flags placed before the subcommand (e.g. `tincan --as lead send ...`).
+                while let Some(&tok) = tokens.peek() {
+                    if !tok.starts_with("--") {
+                        break;
+                    }
+                    let flag = tok.split('=').next().unwrap_or(tok);
+                    assert!(
+                        global_flags.contains(flag),
+                        "skills/{skill_name}/SKILL.md references unknown global flag {flag:?} in `tincan {invocation}`"
+                    );
+                    tokens.next();
+                    if !tok.contains('=') {
+                        tokens.next();
+                    }
+                }
+                let Some(subcmd) = tokens.next() else {
+                    continue;
+                };
+                let valid_flags = subcommands.get(subcmd).unwrap_or_else(|| {
+                    panic!(
+                        "skills/{skill_name}/SKILL.md references unknown subcommand {subcmd:?} in `tincan {invocation}`"
+                    )
+                });
+                for tok in tokens {
+                    if tok.starts_with("--") {
+                        let flag = tok
+                            .split('=')
+                            .next()
+                            .unwrap_or(tok)
+                            .trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+                        assert!(
+                            valid_flags.contains(flag) || global_flags.contains(flag),
+                            "skills/{skill_name}/SKILL.md references unknown flag {flag:?} for `tincan {subcmd}` in `tincan {invocation}`"
+                        );
+                    }
+                }
+                checked += 1;
+            }
+        }
+        assert!(
+            checked > 0,
+            "expected to verify tincan commands in SKILL.md"
         );
     }
 }
