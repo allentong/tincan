@@ -8,6 +8,7 @@
 
 mod cmd;
 
+use crate::identity::SafeName;
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -30,7 +31,7 @@ const RESERVED: [&str; 3] = ["none", "auto", "cmd"];
 
 #[derive(Debug, Clone)]
 pub struct Driver {
-    pub name: String,
+    pub name: SafeName,
     /// Env var holding this session's target inside the terminal (`--wake auto` reads it).
     pub detect_env: Option<String>,
     /// argv that prints recent screen text. Placeholders: {target}.
@@ -94,19 +95,15 @@ fn parse(v: &Value, builtin: bool) -> Result<Driver, String> {
             .collect::<Option<_>>()?;
         (!a.is_empty()).then_some(a)
     };
-    let name = v
+    let raw_name = v
         .get("name")
         .and_then(Value::as_str)
-        .ok_or("driver needs a \"name\"")?
-        .to_string();
-    if RESERVED.contains(&name.as_str())
-        || name.len() > 64
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        return Err(format!("driver name {name:?} is reserved or invalid"));
+        .ok_or("driver needs a \"name\"")?;
+    if RESERVED.contains(&raw_name) {
+        return Err(format!("driver name {raw_name:?} is reserved or invalid"));
     }
+    let name = SafeName::parse(raw_name)
+        .map_err(|_| format!("driver name {raw_name:?} is reserved or invalid"))?;
     let nudge: Vec<Vec<String>> = v
         .get("nudge")
         .and_then(Value::as_array)
@@ -134,7 +131,7 @@ fn parse(v: &Value, builtin: bool) -> Result<Driver, String> {
 
 impl Driver {
     pub fn describe(&self) -> Value {
-        json!({"name": self.name, "builtin": self.builtin, "detect_env": self.detect_env,
+        json!({"name": self.name.as_str(), "builtin": self.builtin, "detect_env": self.detect_env,
                "busy_check": self.screen.is_some()})
     }
 }
@@ -222,7 +219,7 @@ impl Waker for Template {
 fn kinds(drivers: &[Driver]) -> Vec<String> {
     drivers
         .iter()
-        .map(|d| d.name.clone())
+        .map(|d| d.name.as_str().to_string())
         .chain(["cmd".to_string()])
         .collect()
 }
@@ -460,6 +457,7 @@ mod tests {
 
     #[test]
     fn reserved_and_malformed_drivers_rejected() {
+        assert!(parse(&json!({"name": "", "nudge": [["x"]]}), false).is_err());
         assert!(parse(&json!({"name": "cmd", "nudge": [["x"]]}), false).is_err());
         assert!(parse(&json!({"name": "../bad", "nudge": [["x"]]}), false).is_err());
         assert!(parse(&json!({"name": "z", "nudge": []}), false).is_err());

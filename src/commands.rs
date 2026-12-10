@@ -232,7 +232,7 @@ fn extensions() -> Value {
     errors.extend(update_error);
     let harnesses: Vec<Value> = profiles
         .iter()
-        .map(|p| json!({"name": p.name, "process_names": p.process_names, "hooks_file": p.hooks_file}))
+        .map(|p| json!({"name": p.name.as_str(), "process_names": p.process_names, "hooks_file": p.hooks_file}))
         .collect();
     let mut wake: Vec<Value> = drivers.iter().map(wake::Driver::describe).collect();
     wake.push(json!({"name": "cmd", "builtin": true, "detect_env": null, "busy_check": false}));
@@ -248,12 +248,9 @@ fn register(
     wake: Option<String>,
     workspace: PathBuf,
 ) -> Result<Option<Value>> {
-    if !identity::valid_role(&role) {
-        return Err(TincanError::new(
-            Code::Usage,
-            format!("invalid role {role:?}: use 1-64 letters, digits, '-', '_' or '.'"),
-        ));
-    }
+    let role = identity::SafeName::parse(role)
+        .map_err(|e| TincanError::new(Code::Usage, format!("invalid role {e}")))?
+        .into_string();
     if pid.is_some_and(|p| p < 0) {
         return Err(TincanError::new(Code::Usage, "--pid must be positive"));
     }
@@ -266,7 +263,7 @@ fn register(
         None => caller.owner_pid,
     };
     let harness = harness
-        .or(caller.harness.as_ref().map(|h| h.name.clone()))
+        .or(caller.harness.as_ref().map(|h| h.name.as_str().to_string()))
         .unwrap_or_else(|| "unknown".into());
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     sweep(&tx)?;
