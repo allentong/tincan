@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.1](https://github.com/allentong/tincan/compare/v0.1.0...v0.1.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **config:** unify extension config loading, home lookup, and field type errors ([#47](https://github.com/allentong/tincan/issues/47)) ([f87b2b9](https://github.com/allentong/tincan/commit/f87b2b912f316195186b68035d900b90cf38f785))
+* **duration:** unify duration parsing and reject non-finite or negative env values ([#43](https://github.com/allentong/tincan/issues/43)) ([abb0e04](https://github.com/allentong/tincan/commit/abb0e04cdf8a3eb6243848c1806ff6f6390a03c0))
+* **identity:** enforce SafeName across roles, harnesses, and wake drivers ([#44](https://github.com/allentong/tincan/issues/44)) ([9a88118](https://github.com/allentong/tincan/commit/9a881180068805b8a8bc2eea842ac94eeff8c0be))
+* surface wake errors, keep waiting peers alive, tighten harness match ([#38](https://github.com/allentong/tincan/issues/38)) ([22833e6](https://github.com/allentong/tincan/commit/22833e6cc494d26083d2e0243170e4d50d47b0d4))
+* **wait:** extract verified ReplyGatherer state machine and refresh heartbeat in Stop linger ([#46](https://github.com/allentong/tincan/issues/46)) ([4ecb387](https://github.com/allentong/tincan/commit/4ecb38799f01d3f595c0af6da71c556f24c6cee5))
+* **wake:** make template fill single-pass, StderrLog collision-free, and centralize process-group spawn ([#49](https://github.com/allentong/tincan/issues/49)) ([351ba01](https://github.com/allentong/tincan/commit/351ba01e1c0c95c2684d22c1d71b51178c58b548))
+
 ## 0.1.0 (2026-10-09)
 
 
