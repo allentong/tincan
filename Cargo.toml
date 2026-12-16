@@ -1,6 +1,6 @@
 [package]
 name = "tincan"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Local, daemonless message bus between AI coding agent sessions"
 license = "MIT"
